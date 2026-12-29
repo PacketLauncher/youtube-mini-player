@@ -13,11 +13,21 @@ Gal Shemesh (PacketLauncher): https://github.com/packetlauncher
 ## How to use
 1. No installation is required! Just launch the `YouTube Mini Player.exe` file. The program will open in the system tray icons and by default shows a small window, asking you to either drag and drop or to paste a YouTube video link.
 2. Drag and drop a video link or paste one from the clipboard to open the video in the mini player; it will start playing automatically. To open another video, just drag and drop another video link onto the playing video.
-3. You may change the mini window size and position to your liking; your custom settings will be saved under `C:\Users\%username%\AppData\Local\YouTubeMiniPlayer`.
+3. You may change the mini window size and position to your liking; your custom settings will be saved in a `settings.xml` file under `C:\Users\%username%\AppData\Local\YouTubeMiniPlayer`.
 4. Left-click the tray icon to toggle the mini player overlay ON and OFF, which allows to hide it while it plays in the background.
 6. Right-click the tray icon to open the context menu, from which you can show/hide the mini player, enter mini full screen mode*, and close the current playing video.
 
 * Changing from normal to mini full screen mode takes about 3-4 seconds for the setting to load, and may flicker a large variant of the window for a slight moment before it refreshes in the mini player; I couldn't manage to make it faster, nor to hide this flickering behavior. It's not a big thing, but be my guest to fix it if you wish. If you succeed, please make a pull request.
+
+## Changelog
+v1.0.0.1
+December 29, 2026
+- Added a History list of 40 items to the context menu; history is saved in the XML.
+
+v1.0.0.0
+December 28, 2026
+- Initial release.
+
 
 ## Info for devs
 The following info is for developers who wish to make further adjustments to the program for their own personal use:

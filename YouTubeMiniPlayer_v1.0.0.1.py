@@ -1,8 +1,8 @@
 """
-YouTube Mini Player v028 - Brave app-mode proof of concept for Windows.
+YouTube Mini Player v029 - Brave app-mode proof of concept for Windows.
 
 Install: py -m pip install pywin32 pystray pillow psutil tkinterdnd2 uiautomation
-Run:     py YouTubeMiniPlayer_v028.py
+Run:     py YouTubeMiniPlayer_v029.py
 
 The video is played by Brave itself using its normal browser profile/settings.
 No video downloader, proxy, ad filter, or separate media engine is included.
@@ -62,7 +62,7 @@ except ImportError as exc:
 auto = None
 
 APP_NAME = "YouTube Mini Player"
-VERSION = "v028"
+VERSION = "v029"
 WINDOW_CLASS = "Chrome_WidgetWin_1"
 # Stable across versioned scripts and future packaged executables.
 INSTANCE_MUTEX = r"Local\YouTubeMiniPlayer.3df690fa-1c6d-44d4-bbc2-e2f9b2a7a75a"
@@ -218,6 +218,75 @@ def youtube_url(raw):
         if params.get(key):
             query[key] = params[key][0]
     return "https://www.youtube.com/watch?" + urlencode(query)
+
+
+HISTORY_LIMIT = 40
+
+
+def history_key(url):
+    try:
+        return parse_qs(urlsplit(youtube_url(url)).query)["v"][0]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def load_video_history(path=None):
+    entries = []
+    seen = set()
+    try:
+        root = ET.parse(path or settings_path()).getroot()
+        for node in root.findall("History/Video"):
+            url = node.get("url", "")
+            key = history_key(url)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            entries.append((youtube_url(url), (node.text or "").strip() or key))
+            if len(entries) >= HISTORY_LIMIT:
+                break
+    except (OSError, ET.ParseError, ValueError):
+        pass
+    return tuple(entries)
+
+
+def save_video_history(entries, path=None):
+    path = Path(path or settings_path())
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            root = ET.parse(path).getroot()
+            if root.tag != "YouTubeMiniPlayerSettings":
+                root = ET.Element("YouTubeMiniPlayerSettings")
+        except (OSError, ET.ParseError, ValueError):
+            root = ET.Element("YouTubeMiniPlayerSettings")
+        for old in root.findall("History"):
+            root.remove(old)
+        history = ET.SubElement(root, "History")
+        for url, title in entries[:HISTORY_LIMIT]:
+            # Exclude invalid XML control characters from page titles.
+            title = "".join(c for c in title if c in "\t\n\r" or
+                            0x20 <= ord(c) <= 0xD7FF or
+                            0xE000 <= ord(c) <= 0xFFFD or
+                            0x10000 <= ord(c) <= 0x10FFFF)
+            ET.SubElement(history, "Video", url=url).text = title
+        tree = ET.ElementTree(root)
+        ET.indent(tree, space="  ")
+        temp = path.with_suffix(".tmp")
+        tree.write(temp, encoding="utf-8", xml_declaration=True)
+        os.replace(temp, path)
+        return True
+    except (OSError, ValueError) as exc:
+        print("Could not save video history:", str(exc), flush=True)
+        return False
+
+
+def recent_video_entries(entries, url):
+    url = youtube_url(url)
+    key = history_key(url)
+    title = next((title for old, title in entries if history_key(old) == key), key)
+    return ((url, title),) + tuple(
+        entry for entry in entries if history_key(entry[0]) != key
+    )[:HISTORY_LIMIT - 1]
 
 
 def dropped_youtube_url(raw, splitlist):
@@ -1830,6 +1899,129 @@ def keep_dialog_in_work_area(win, placement="clamp", point=None):
         pass
 
 
+class HistoryTrayIcon(pystray.Icon):
+    """Native Windows tray popup with a right-click action on history entries.
+
+    Keep the tracking menus independent of pystray's cached menu, which may be
+    refreshed by the Tk thread while the user is browsing the history.
+    """
+    WM_MENURBUTTONUP = 0x0122
+    TPM_RECURSE = 0x0001
+    TPM_RETURNCMD = 0x0100
+    TPM_RIGHTALIGN = 0x0008
+    TPM_BOTTOMALIGN = 0x0020
+
+    def __init__(self, app, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.app = app
+        self.history_popup = None
+        self.history_commands = {}
+        self.history_context_selected = False
+        self._message_handlers[self.WM_MENURBUTTONUP] = self.on_history_right_click
+
+    def track_popup(self, menu, flags, x, y):
+        fn = ctypes.windll.user32.TrackPopupMenuEx
+        fn.argtypes = (wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                       wintypes.HWND, wintypes.LPVOID)
+        fn.restype = wintypes.UINT
+        return fn(menu, flags | self.TPM_RETURNCMD, x, y, self._menu_hwnd, None)
+
+    @staticmethod
+    def menu_text(title):
+        title = " ".join(title.split())
+        if len(title) > 100:
+            title = title[:97] + "..."
+        return title.replace("&", "&&")
+
+    def _on_notify(self, wparam, lparam):
+        if lparam != win32con.WM_RBUTTONUP:
+            return super()._on_notify(wparam, lparam)
+        menu = submenu = None
+        attached = False
+        commands = {}
+        entries = self.app.history
+        self.history_context_selected = False
+        try:
+            menu = win32gui.CreatePopupMenu()
+            submenu = win32gui.CreatePopupMenu()
+            self.history_popup = submenu
+            self.history_commands = {}
+            def item(target, id_, label, action, checked=False, enabled=True):
+                flags = win32con.MF_STRING
+                if checked:
+                    flags |= win32con.MF_CHECKED
+                if not enabled:
+                    flags |= win32con.MF_GRAYED
+                win32gui.AppendMenu(target, flags, id_, label)
+                commands[id_] = action
+
+            def separator(target):
+                win32gui.AppendMenu(target, win32con.MF_SEPARATOR, 0, "")
+
+            item(submenu, 10, "Clear list", "history_clear", enabled=bool(entries))
+            separator(submenu)
+            for index, (url, title) in enumerate(entries):
+                id_ = 100 + index
+                self.history_commands[id_] = url
+                item(submenu, id_, self.menu_text(title), ("history_play", url))
+            flags = win32con.MF_POPUP | (win32con.MF_GRAYED if not entries else 0)
+            win32gui.AppendMenu(menu, flags, submenu, "History")
+            attached = True
+            separator(menu)
+            item(menu, 1, "Show / Hide player", "toggle", checked=self.app.tray_player_shown)
+            item(menu, 2, "Mini full screen mode", "fullscreen", checked=self.app.mini_fullscreen)
+            separator(menu)
+            item(menu, 3, "Close video", "close",
+                 enabled=bool(self.app.player_hwnd and self.app.player_identity))
+            separator(menu)
+            item(menu, 4, "About", "about")
+            item(menu, 5, "Exit", "exit")
+            try:
+                win32gui.SetForegroundWindow(self._hwnd)
+            except Exception:
+                pass
+            x, y = win32gui.GetCursorPos()
+            selected = self.track_popup(menu, self.TPM_RIGHTALIGN | self.TPM_BOTTOMALIGN, x, y)
+            if selected in commands and not self.history_context_selected:
+                self.app.actions.put(commands[selected])
+        except Exception as exc:
+            print("History tray menu:", type(exc).__name__, str(exc), flush=True)
+            # Preserve the ordinary tray actions if native menu creation fails.
+            if not attached:
+                return super()._on_notify(wparam, lparam)
+        finally:
+            self.history_popup = None
+            self.history_commands = {}
+            if menu:
+                win32gui.DestroyMenu(menu)
+            if submenu and not attached:
+                win32gui.DestroyMenu(submenu)
+            try:
+                win32gui.PostMessage(self._hwnd, win32con.WM_NULL, 0, 0)
+            except Exception:
+                pass
+        return 0
+
+    def on_history_right_click(self, position, menu):
+        if not self.history_popup or int(menu) != int(self.history_popup):
+            return 0
+        selected = win32gui.GetMenuItemID(menu, position)
+        url = self.history_commands.get(selected)
+        if not url:
+            return 0
+        context = win32gui.CreatePopupMenu()
+        try:
+            win32gui.AppendMenu(context, win32con.MF_STRING, 1, "Remove from list")
+            x, y = win32gui.GetCursorPos()
+            if self.track_popup(context, self.TPM_RECURSE, x, y) == 1:
+                self.history_context_selected = True
+                self.app.actions.put(("history_remove", url))
+                ctypes.windll.user32.EndMenu()
+        finally:
+            win32gui.DestroyMenu(context)
+        return 0
+
+
 class MiniPlayer:
     def __init__(self):
         self.root = TkinterDnD.Tk()
@@ -1839,6 +2031,7 @@ class MiniPlayer:
         self.root.attributes("-topmost", True)  # Only the drop target; the player remains normal.
         self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw)
         self.actions = queue.Queue()
+        self.history = load_video_history()
         self.brave = find_brave()
         self.player_hwnd = None
         self.player_identity = None
@@ -1941,8 +2134,8 @@ class MiniPlayer:
         # Only the invisible default action is bold in a native Windows
         # menu. The visible item is a regular, independently checkable item.
         self.tray_player_shown=self.root.state() not in ("withdrawn","iconic")
-        self.icon = pystray.Icon(
-            "YouTubeMiniPlayer", tray_image(), APP_NAME,
+        self.icon = HistoryTrayIcon(
+            self, "YouTubeMiniPlayer", tray_image(), APP_NAME,
             pystray.Menu(
                 pystray.MenuItem("Show / Hide shortcut", self.enqueue("toggle"),
                                  default=True, visible=False),
@@ -2132,6 +2325,47 @@ class MiniPlayer:
             self.actions.put(action)
         return callback
 
+    def set_history(self, entries):
+        entries = tuple(entries)[:HISTORY_LIMIT]
+        if entries == self.history:
+            return
+        if save_video_history(entries):
+            self.history = entries
+
+    def record_history(self, url):
+        self.set_history(recent_video_entries(self.history, url))
+
+    def update_history_title(self, title):
+        key = history_key(self.player_url)
+        if not key or not title:
+            return
+        title = " ".join(title.split())
+        if not title or title.lower() in ("youtube", "brave", "new tab", APP_NAME.lower()):
+            return
+        self.set_history((url, title if history_key(url) == key else old_title)
+                         for url, old_title in self.history)
+
+    def replay_history(self, url):
+        if self.pending or self.capture_pending or self.exiting or self.exit_requested:
+            return
+        if not any(history_key(old) == history_key(url) for old, _ in self.history):
+            return
+        self.manual_timestamp_target = None
+        if self.valid_player() or self.try_recover_player():
+            if not win32gui.IsWindowVisible(self.player_hwnd) or win32gui.IsIconic(self.player_hwnd):
+                self.reveal_player(self.player_hwnd, self.player_identity)
+        self.play(url, replace_in_place=True)
+
+    def clear_history(self):
+        if self.history and messagebox.askyesno(
+                APP_NAME, "Are you sure that you want to delete recent files list?",
+                parent=self.root, default=messagebox.NO):
+            self.set_history(())
+
+    def remove_history(self, url):
+        key = history_key(url)
+        self.set_history(entry for entry in self.history if history_key(entry[0]) != key)
+
     def track_player_window(self,hwnd,identity):
         self.managed_windows[hwnd]=identity
         marker="YouTubeMiniPlayer.owned."+uuid.uuid4().hex
@@ -2195,6 +2429,13 @@ class MiniPlayer:
             title_key = title.lower().removesuffix(" - brave").strip()
             if self.player_mode == "normal" and self.original_title is None and title_key.endswith(" - youtube"):
                 self.original_title = title
+            if self.player_mode == "normal" and self.original_title == title and title_key.endswith(" - youtube"):
+                clean_title = title.removesuffix(" - Brave").strip()
+                self.update_history_title(clean_title[:-len(" - YouTube")].strip())
+            elif self.player_mode == "mini" and self.embed_host and self.embed_token:
+                state = self.embed_host.state(self.embed_token)
+                if state and history_key(state.get("video_url")) == history_key(self.player_url):
+                    self.update_history_title(state.get("video_title"))
             # Do not use a common ID already shared by a regular Brave window,
             # or a generic loading title, as a recovery identity.
             if not app_id or "youtube" not in app_id.lower():
@@ -2343,7 +2584,8 @@ class MiniPlayer:
             self.manual_timestamp_target = None
         replacing=replace_in_place and self.valid_player()
         mode=("mini" if self.mini_fullscreen else "normal") if (not replacing or self.embedding_fallback) else self.player_mode
-        self.launch_video(url,mode,switching=replacing)
+        if self.launch_video(url,mode,switching=replacing):
+            self.record_history(url)
 
     def dispose_drag_overlay(self, win):
         if win is not None:
@@ -3424,6 +3666,16 @@ class MiniPlayer:
                 action = self.actions.get_nowait()
             except queue.Empty:
                 break
+            if isinstance(action, tuple):
+                kind, url = action
+                if kind == "history_play":
+                    self.replay_history(url)
+                elif kind == "history_remove":
+                    self.remove_history(url)
+                continue
+            if action == "history_clear":
+                self.clear_history()
+                continue
             if action == "exit":
                 self.exit()
                 if self.exiting:
