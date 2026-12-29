@@ -22,11 +22,14 @@ Gal Shemesh (PacketLauncher): https://github.com/packetlauncher
 ## Changelog
 v1.0.0.1
 December 29, 2026
-- Added a History list of 40 items to the context menu; history is saved in the XML and updates when a new video is opened, including when auto-play is ON, with an option to remove individual items from the list or to clear it entirely. Items can be dragged and drop amongst each other to organize the list.
-
+- Added a playing history list of 40 entries to the context menu:
+  - History is saved in the XML and updates when a new video is opened, including when a video changes upon end when auto-play is ON.
+  - Right-click on a historoy entry would open a context menu from which entires can be pinned so they don't get overwritten, unpinned, removed from the list individually, and cleared altogether.
+  - Entries can also be dragged and dropped amongst each other to organize their order in both pinned and non-pinned lists respectively.
+  - A musical note symbol will be shown to the end of the current selected entry to keep track which entry is playing.
 - Added Back and Forward arrow buttons to the title bar for navigating videos back and forth.
-
-- Show/hide states are now saved in the XML so program could start minimized if launched from Windows startup.
+- Show/hide states are now saved in the XML so the program could start minimized if launched from Windows startup.
+- Context menus now follow system theme and support dark mode.
 
 v1.0.0.0
 December 28, 2026

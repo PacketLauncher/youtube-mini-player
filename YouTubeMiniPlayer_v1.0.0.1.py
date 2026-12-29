@@ -2062,6 +2062,65 @@ def windows_dark_theme():
         return False
 
 
+_native_menu_theme_api = None
+_native_menu_theme_mode = None
+
+
+def windows_high_contrast():
+    class HIGHCONTRASTW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwFlags", wintypes.DWORD),
+                    ("lpszDefaultScheme", wintypes.LPWSTR)]
+
+    try:
+        info = HIGHCONTRASTW()
+        info.cbSize = ctypes.sizeof(info)
+        query = ctypes.windll.user32.SystemParametersInfoW
+        query.argtypes = (wintypes.UINT, wintypes.UINT, wintypes.LPVOID, wintypes.UINT)
+        query.restype = wintypes.BOOL
+        if query(0x0042, info.cbSize, ctypes.byref(info), 0):  # SPI_GETHIGHCONTRAST
+            return bool(info.dwFlags & 1)
+    except Exception:
+        pass
+    return False
+
+
+def apply_native_menu_theme():
+    """Match the Windows app theme for this process's native popup menus."""
+    global _native_menu_theme_api, _native_menu_theme_mode
+    try:
+        version = sys.getwindowsversion()
+        # Ordinal 135 has a different signature on Windows 10 1809.
+        # SetPreferredAppMode is available on 1903 and later.
+        if version.major != 10 or version.build < 18362:
+            return
+        if _native_menu_theme_api is False:
+            return
+        if _native_menu_theme_api is None:
+            try:
+                dll = ctypes.WinDLL("uxtheme.dll", use_last_error=True)
+                preferred = dll[135]  # SetPreferredAppMode
+                preferred.argtypes = (ctypes.c_int,)
+                preferred.restype = ctypes.c_int
+                flush = dll[136]  # FlushMenuThemes
+                flush.argtypes = ()
+                flush.restype = None
+                _native_menu_theme_api = (dll, preferred, flush)
+            except (OSError, AttributeError):
+                _native_menu_theme_api = False
+                return
+        # Do not override the accessibility scheme when High Contrast is on.
+        mode = 0 if windows_high_contrast() else (2 if windows_dark_theme() else 3)
+        if mode != _native_menu_theme_mode:
+            _, preferred, flush = _native_menu_theme_api
+            preferred(mode)
+            flush()
+            _native_menu_theme_mode = mode
+    except Exception:
+        # These optional Windows theme exports are not a public API.
+        # Keep the original native menus usable on unsupported builds.
+        pass
+
+
 def tk_window_handle(root):
     """Tk's native title bar belongs to its outer Win32 wrapper HWND."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -2271,6 +2330,7 @@ class HistoryTrayIcon(pystray.Icon):
         self.history_section_separator = None
         self.history_context_active = False
         self.history_click_selection = None
+        self.history_menu_player_key = None
         self.history_drag_image = None
         self.history_drag_marker = None
         self.history_drag_preview_failed = False
@@ -2423,7 +2483,7 @@ class HistoryTrayIcon(pystray.Icon):
         modify.argtypes = (wintypes.HMENU, wintypes.UINT, wintypes.UINT,
                            ctypes.c_size_t, wintypes.LPCWSTR)
         modify.restype = wintypes.BOOL
-        if not modify(self.history_popup, command, flags, command, self.menu_text(title)):
+        if not modify(self.history_popup, command, flags, command, self.menu_text(title, url)):
             raise OSError("Could not update the history row.")
         self.history_rows[command] = row
         self.history_commands[command] = url
@@ -2751,20 +2811,33 @@ class HistoryTrayIcon(pystray.Icon):
         elif selected == 4:
             self.move_open_history_item(command, 1, popup_window)
 
-    @staticmethod
-    def menu_text(title):
+    def current_player_history_key(self):
+        hwnd, identity, url = self.app.player_hwnd, self.app.player_identity, self.app.player_url
+        if hwnd and identity and window_identity(hwnd) == identity:
+            return history_key(url)
+        return None
+
+    def menu_text(self, title, url):
         title = " ".join(title.split())
         if len(title) > 100:
             title = title[:97] + "..."
-        return title.replace("&", "&&")
+        label = title.replace("&", "&&")
+        if self.history_menu_player_key and history_key(url) == self.history_menu_player_key:
+            label += "  ♪"
+        return label
 
     def _on_notify(self, wparam, lparam):
         if lparam != win32con.WM_RBUTTONUP:
             return super()._on_notify(wparam, lparam)
+        # Refresh the theme before opening, never while a menu is tracking.
+        apply_native_menu_theme()
         menu = submenu = None
         attached = False
         commands = {}
         entries = self.app.history
+        # Snapshot the loaded video with the menu's history snapshot. This
+        # also keeps its indicator attached to the URL during in-place edits.
+        self.history_menu_player_key = self.current_player_history_key()
         self.history_context_active = False
         self.history_click_selection = None
         try:
@@ -2795,7 +2868,7 @@ class HistoryTrayIcon(pystray.Icon):
                 id_ = 100 + index
                 self.history_commands[id_] = url
                 self.history_rows[id_] = (url, title, pinned)
-                item(submenu, id_, self.menu_text(title), ("history_play", url), checked=pinned)
+                item(submenu, id_, self.menu_text(title, url), ("history_play", url), checked=pinned)
             flags = win32con.MF_POPUP | (win32con.MF_GRAYED if not entries else 0)
             win32gui.AppendMenu(menu, flags, submenu, "History")
             attached = True
@@ -2837,6 +2910,7 @@ class HistoryTrayIcon(pystray.Icon):
             self.history_section_separator = None
             self.history_context_active = False
             self.history_click_selection = None
+            self.history_menu_player_key = None
             if menu:
                 win32gui.DestroyMenu(menu)
             if submenu and not attached:
@@ -3448,6 +3522,7 @@ class PlayerNavigationStrip:
 class MiniPlayer:
     def __init__(self):
         show_on_startup = load_player_visibility()
+        apply_native_menu_theme()
         self.root = TkinterDnD.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
