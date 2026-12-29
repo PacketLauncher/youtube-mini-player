@@ -53,7 +53,6 @@ except ImportError as exc:
 auto = None
 
 APP_NAME = "YouTube Mini Player"
-VERSION = "v034"
 WINDOW_CLASS = "Chrome_WidgetWin_1"
 # Stable across versioned scripts and future packaged executables.
 INSTANCE_MUTEX = r"Local\YouTubeMiniPlayer.3df690fa-1c6d-44d4-bbc2-e2f9b2a7a75a"
@@ -232,11 +231,28 @@ def load_video_history(path=None):
             if not key or key in seen:
                 continue
             seen.add(key)
-            entries.append((youtube_url(url), (node.text or "").strip() or key))
-            if len(entries) >= HISTORY_LIMIT:
-                break
+            pinned = node.get("pinned", "").strip().lower() in ("true", "1")
+            entries.append((youtube_url(url), (node.text or "").strip() or key, pinned))
     except (OSError, ET.ParseError, ValueError):
         pass
+    return trim_video_history(entries)
+
+
+def group_video_history(entries):
+    """Keep the pinned section first, preserving order within each section."""
+    entries = tuple(entries)
+    return tuple(entry for entry in entries if entry[2]) + tuple(
+        entry for entry in entries if not entry[2])
+
+
+def trim_video_history(entries):
+    """Evict bottommost unpinned entries, never a pinned video."""
+    entries = list(group_video_history(entries))
+    for index in range(len(entries) - 1, -1, -1):
+        if len(entries) <= HISTORY_LIMIT:
+            break
+        if not entries[index][2]:
+            del entries[index]
     return tuple(entries)
 
 
@@ -253,13 +269,16 @@ def save_video_history(entries, path=None):
         for old in root.findall("History"):
             root.remove(old)
         history = ET.SubElement(root, "History")
-        for url, title in entries[:HISTORY_LIMIT]:
+        for url, title, pinned in trim_video_history(entries):
             # Exclude invalid XML control characters from page titles.
             title = "".join(c for c in title if c in "\t\n\r" or
                             0x20 <= ord(c) <= 0xD7FF or
                             0xE000 <= ord(c) <= 0xFFFD or
                             0x10000 <= ord(c) <= 0x10FFFF)
-            ET.SubElement(history, "Video", url=url).text = title
+            node = ET.SubElement(history, "Video", url=url)
+            if pinned:
+                node.set("pinned", "true")
+            node.text = title
         tree = ET.ElementTree(root)
         ET.indent(tree, space="  ")
         temp = path.with_suffix(".tmp")
@@ -274,10 +293,14 @@ def save_video_history(entries, path=None):
 def recent_video_entries(entries, url):
     url = youtube_url(url)
     key = history_key(url)
-    title = next((title for old, title in entries if history_key(old) == key), key)
-    return ((url, title),) + tuple(
+    existing = next((entry for entry in entries if history_key(entry[0]) == key), None)
+    if existing and existing[2]:
+        # Keep a pinned video's position and saved link when replaying it.
+        return tuple(entries)
+    title = existing[1] if existing else key
+    return trim_video_history(((url, title, False),) + tuple(
         entry for entry in entries if history_key(entry[0]) != key
-    )[:HISTORY_LIMIT - 1]
+    ))
 
 
 def dropped_youtube_url(raw, splitlist):
@@ -2100,6 +2123,112 @@ def keep_dialog_in_work_area(win, placement="clamp", point=None):
         pass
 
 
+class HistoryDragPreview:
+    """Click-through native drag image or insertion marker, on the tray thread."""
+    def __init__(self, owner, rect, color=None, alpha=255):
+        self.hwnd = None
+        self.size = (rect[2] - rect[0], rect[3] - rect[1])
+        self.position = None
+        width, height = self.size
+        if width <= 0 or height <= 0:
+            raise ValueError("Invalid drag preview size.")
+        gdi = ctypes.windll.gdi32
+        user32 = ctypes.windll.user32
+
+        class BLENDFUNCTION(ctypes.Structure):
+            _fields_ = [("BlendOp", wintypes.BYTE), ("BlendFlags", wintypes.BYTE),
+                        ("SourceConstantAlpha", wintypes.BYTE), ("AlphaFormat", wintypes.BYTE)]
+
+        gdi.CreateCompatibleDC.argtypes = (wintypes.HDC,)
+        gdi.CreateCompatibleDC.restype = wintypes.HDC
+        gdi.CreateCompatibleBitmap.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
+        gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        gdi.SelectObject.argtypes = (wintypes.HDC, wintypes.HANDLE)
+        gdi.SelectObject.restype = wintypes.HANDLE
+        gdi.BitBlt.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, wintypes.HDC,
+                               ctypes.c_int, ctypes.c_int, wintypes.DWORD)
+        gdi.BitBlt.restype = wintypes.BOOL
+        gdi.DeleteObject.argtypes = (wintypes.HANDLE,)
+        gdi.DeleteObject.restype = wintypes.BOOL
+        gdi.DeleteDC.argtypes = (wintypes.HDC,)
+        gdi.DeleteDC.restype = wintypes.BOOL
+        update = user32.UpdateLayeredWindow
+        update.argtypes = (wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+                           ctypes.POINTER(wintypes.SIZE), wintypes.HDC,
+                           ctypes.POINTER(wintypes.POINT), wintypes.DWORD,
+                           ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD)
+        update.restype = wintypes.BOOL
+        screen = win32gui.GetDC(0)
+        memory = bitmap = previous = brush = None
+        try:
+            memory = gdi.CreateCompatibleDC(screen)
+            bitmap = gdi.CreateCompatibleBitmap(screen, width, height)
+            if not memory or not bitmap:
+                raise OSError("Could not allocate the drag preview.")
+            previous = gdi.SelectObject(memory, bitmap)
+            if not previous:
+                raise OSError("Could not select the drag preview bitmap.")
+            if color is None:
+                # Copy only the selected menu row, including its actual title,
+                # checkmark, colors and DPI-dependent font.
+                if not gdi.BitBlt(memory, 0, 0, width, height, screen,
+                                  rect[0], rect[1], 0x40CC0020):  # SRCCOPY | CAPTUREBLT
+                    raise OSError("Could not copy the history row.")
+            else:
+                brush = win32gui.CreateSolidBrush(color)
+                win32gui.FillRect(memory, (0, 0, width, height), brush)
+            self.hwnd = win32gui.CreateWindowEx(
+                win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT |
+                win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_NOACTIVATE |
+                win32con.WS_EX_TOPMOST,
+                "STATIC", "", win32con.WS_POPUP | win32con.WS_DISABLED,
+                rect[0], rect[1], width, height, owner, 0,
+                win32api.GetModuleHandle(None), None)
+            destination = wintypes.POINT(rect[0], rect[1])
+            size = wintypes.SIZE(width, height)
+            origin = wintypes.POINT(0, 0)
+            blend = BLENDFUNCTION(0, 0, alpha, 0)
+            if not update(self.hwnd, screen, ctypes.byref(destination), ctypes.byref(size),
+                          memory, ctypes.byref(origin), 0, ctypes.byref(blend), 2):  # ULW_ALPHA
+                raise OSError("Could not create the layered drag image.")
+        except Exception:
+            self.destroy()
+            raise
+        finally:
+            if previous and memory:
+                gdi.SelectObject(memory, previous)
+            if bitmap:
+                gdi.DeleteObject(bitmap)
+            if brush:
+                win32gui.DeleteObject(brush)
+            if memory:
+                gdi.DeleteDC(memory)
+            win32gui.ReleaseDC(0, screen)
+
+    def show_at(self, x, y):
+        position = (x, y)
+        if self.hwnd and position != self.position:
+            win32gui.SetWindowPos(self.hwnd, win32con.HWND_TOPMOST, x, y, 0, 0,
+                                  win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE |
+                                  win32con.SWP_SHOWWINDOW)
+            self.position = position
+
+    def hide(self):
+        if self.hwnd and self.position is not None:
+            win32gui.ShowWindow(self.hwnd, win32con.SW_HIDE)
+            self.position = None
+
+    def destroy(self):
+        if self.hwnd:
+            try:
+                win32gui.DestroyWindow(self.hwnd)
+            except Exception:
+                pass
+            self.hwnd = None
+        self.position = None
+
+
 class HistoryTrayIcon(pystray.Icon):
     """Native Windows tray popup with a right-click action on history entries.
 
@@ -2117,7 +2246,13 @@ class HistoryTrayIcon(pystray.Icon):
         self.app = app
         self.history_popup = None
         self.history_commands = {}
-        self.history_context_selected = False
+        self.history_rows = {}
+        self.history_section_separator = None
+        self.history_context_active = False
+        self.history_click_selection = None
+        self.history_drag_image = None
+        self.history_drag_marker = None
+        self.history_drag_preview_failed = False
         self._message_handlers[self.WM_MENURBUTTONUP] = self.on_history_right_click
 
     def track_popup(self, menu, flags, x, y):
@@ -2126,6 +2261,474 @@ class HistoryTrayIcon(pystray.Icon):
                        wintypes.HWND, wintypes.LPVOID)
         fn.restype = wintypes.UINT
         return fn(menu, flags | self.TPM_RETURNCMD, x, y, self._menu_hwnd, None)
+
+    def history_url_at_position(self, menu, position):
+        if not self.history_popup or int(menu) != int(self.history_popup) or position < 0:
+            return None
+        get_id = ctypes.windll.user32.GetMenuItemID
+        get_id.argtypes = (wintypes.HMENU, ctypes.c_int)
+        get_id.restype = wintypes.UINT
+        return self.history_commands.get(get_id(menu, position))
+
+    def history_url_at_point(self, x, y):
+        if not self.history_popup:
+            return None
+        user32 = ctypes.windll.user32
+        hit_test = user32.MenuItemFromPoint
+        hit_test.argtypes = (wintypes.HWND, wintypes.HMENU, wintypes.POINT)
+        hit_test.restype = ctypes.c_int
+        point = wintypes.POINT(x, y)
+        position = hit_test(None, self.history_popup, point)
+        return self.history_url_at_position(self.history_popup, position)
+
+    def request_history_context(self, url, point):
+        if not url or self.history_context_active or url not in self.history_commands.values():
+            return False
+        # The parent menu must keep tracking while the context popup tracks
+        # recursively. Suppress our mouse hook for the nested popup itself.
+        self.history_context_active = True
+        try:
+            self.show_history_context(url, point)
+        finally:
+            self.history_context_active = False
+        return True
+
+    def history_menu_window(self, point):
+        try:
+            hwnd = win32gui.WindowFromPoint(point)
+            if (win32gui.GetClassName(hwnd) == "#32768" and
+                    win32process.GetWindowThreadProcessId(hwnd)[0] ==
+                    ctypes.windll.kernel32.GetCurrentThreadId()):
+                return hwnd
+        except Exception:
+            pass
+        return None
+
+    def refresh_open_history(self, popup_window):
+        """Repaint the existing popup without ending its tracking loop."""
+        try:
+            win32gui.DrawMenuBar(self._menu_hwnd)
+        except Exception:
+            pass
+        if (popup_window and win32gui.IsWindow(popup_window) and
+                win32gui.GetClassName(popup_window) == "#32768"):
+            win32gui.InvalidateRect(popup_window, None, True)
+            win32gui.UpdateWindow(popup_window)
+
+    def history_command_for_url(self, url):
+        return next((i for i, value in self.history_commands.items()
+                     if value == url), None)
+
+    def update_history_section_separator(self, old_position_removed=False):
+        old = self.history_section_separator
+        pinned_count = sum(row[2] for row in self.history_rows.values())
+        position = 2 + pinned_count if 0 < pinned_count < len(self.history_rows) else None
+        if old == position and not old_position_removed:
+            return
+        if old is not None and not old_position_removed:
+            win32gui.DeleteMenu(self.history_popup, old, win32con.MF_BYPOSITION)
+        self.history_section_separator = None
+        if position is not None:
+            insert = ctypes.windll.user32.InsertMenuW
+            insert.argtypes = (wintypes.HMENU, wintypes.UINT, wintypes.UINT,
+                               ctypes.c_size_t, wintypes.LPCWSTR)
+            insert.restype = wintypes.BOOL
+            if not insert(self.history_popup, position,
+                          win32con.MF_BYPOSITION | win32con.MF_SEPARATOR, 0, None):
+                raise OSError("Could not insert the history section separator.")
+            self.history_section_separator = position
+
+    def remove_open_history_item(self, url, popup_window):
+        command = self.history_command_for_url(url)
+        if command is None:
+            return
+        try:
+            if self.history_section_separator is not None:
+                win32gui.DeleteMenu(self.history_popup, self.history_section_separator,
+                                    win32con.MF_BYPOSITION)
+                self.history_section_separator = None
+            win32gui.DeleteMenu(self.history_popup, command, win32con.MF_BYCOMMAND)
+            self.history_commands.pop(command, None)
+            self.history_rows.pop(command, None)
+            self.app.actions.put(("history_remove", url))
+            self.update_history_section_separator()
+            if not self.history_commands:
+                win32gui.EnableMenuItem(self.history_popup, 10,
+                                       win32con.MF_BYCOMMAND | win32con.MF_GRAYED)
+                win32gui.AppendMenu(self.history_popup, win32con.MF_STRING |
+                                   win32con.MF_GRAYED, 11, "(Empty)")
+            self.refresh_open_history(popup_window)
+        except Exception as exc:
+            print("Could not refresh the open history menu:", type(exc).__name__, str(exc), flush=True)
+
+    def set_open_history_pin(self, command, pinned, popup_window):
+        url, title, _ = self.history_rows[command]
+        commands = list(self.history_commands)
+        original = [self.history_rows[id_] for id_ in commands]
+        rows = list(original)
+        rows[commands.index(command)] = (url, title, pinned)
+        reordered = group_video_history(rows)
+        changed = []
+        try:
+            for i, row in enumerate(reordered):
+                if row != original[i]:
+                    self.replace_open_history_row(commands[i], row)
+                    changed.append(i)
+            self.update_history_section_separator()
+        except Exception as exc:
+            for i in changed:
+                try:
+                    self.replace_open_history_row(commands[i], original[i])
+                except Exception:
+                    pass
+            try:
+                self.update_history_section_separator()
+            except Exception:
+                pass
+            print("Could not update the history pin:", type(exc).__name__, str(exc), flush=True)
+            return
+        self.app.actions.put(("history_pin", (url, pinned)))
+        try:
+            self.refresh_open_history(popup_window)
+        except Exception:
+            pass
+
+    def replace_open_history_row(self, command, row):
+        url, title, pinned = row
+        flags = win32con.MF_BYCOMMAND | win32con.MF_STRING
+        if pinned:
+            flags |= win32con.MF_CHECKED
+        modify = ctypes.windll.user32.ModifyMenuW
+        modify.argtypes = (wintypes.HMENU, wintypes.UINT, wintypes.UINT,
+                           ctypes.c_size_t, wintypes.LPCWSTR)
+        modify.restype = wintypes.BOOL
+        if not modify(self.history_popup, command, flags, command, self.menu_text(title)):
+            raise OSError("Could not update the history row.")
+        self.history_rows[command] = row
+        self.history_commands[command] = url
+
+    def move_open_history_item(self, command, direction, popup_window):
+        commands = list(self.history_commands)
+        target = commands.index(command) + direction
+        if 0 <= target < len(commands):
+            self.move_open_history_item_to(command, commands[target], popup_window)
+
+    def move_open_history_item_to(self, command, neighbor, popup_window):
+        commands = list(self.history_commands)
+        if command not in commands or neighbor not in commands or command == neighbor:
+            return
+        if self.history_rows[command][2] != self.history_rows[neighbor][2]:
+            return  # Pins and ordinary history have separate ordering.
+        index, target = commands.index(command), commands.index(neighbor)
+        original = [self.history_rows[id_] for id_ in commands]
+        reordered = list(original)
+        reordered.insert(target, reordered.pop(index))
+        changed = []
+        try:
+            # Keep the native menu tracking and its command IDs intact.
+            # Move into the target row, shifting intermediate items by one.
+            for i in range(min(index, target), max(index, target)+1):
+                self.replace_open_history_row(commands[i], reordered[i])
+                changed.append(i)
+        except Exception as exc:
+            for i in changed:
+                try:
+                    self.replace_open_history_row(commands[i], original[i])
+                except Exception:
+                    pass
+            print("Could not move the history item:", type(exc).__name__, str(exc), flush=True)
+            return
+        self.app.actions.put(("history_move", (original[index][0], original[target][0])))
+        try:
+            self.refresh_open_history(popup_window)
+        except Exception:
+            pass
+
+    def history_pointer_url(self, point):
+        # MenuItemFromPoint alone can describe a hidden or obscured submenu.
+        # Only act on a visible native popup belonging to this tray thread.
+        if not self.history_popup or not self.history_menu_window(point):
+            return None
+        return self.history_url_at_point(*point)
+
+    def history_row_rect(self, command):
+        if command is None or not self.history_popup:
+            return None
+        user32 = ctypes.windll.user32
+        count = user32.GetMenuItemCount
+        count.argtypes = (wintypes.HMENU,)
+        count.restype = ctypes.c_int
+        get_id = user32.GetMenuItemID
+        get_id.argtypes = (wintypes.HMENU, ctypes.c_int)
+        get_id.restype = wintypes.UINT
+        get_rect = user32.GetMenuItemRect
+        get_rect.argtypes = (wintypes.HWND, wintypes.HMENU, wintypes.UINT,
+                             ctypes.POINTER(wintypes.RECT))
+        get_rect.restype = wintypes.BOOL
+        for i in range(count(self.history_popup)):
+            if get_id(self.history_popup, i) == command:
+                rect = wintypes.RECT()
+                if get_rect(None, self.history_popup, i, ctypes.byref(rect)):
+                    if rect.right > rect.left and rect.bottom > rect.top:
+                        return rect.left, rect.top, rect.right, rect.bottom
+                break
+        return None
+
+    def history_drop_slot(self, source, point):
+        target = self.history_pointer_url(point)
+        command = self.history_command_for_url(source)
+        neighbor = self.history_command_for_url(target) if target else None
+        if command is None or neighbor is None:
+            return None
+        if self.history_rows[command][2] != self.history_rows[neighbor][2]:
+            return None
+        rect = self.history_row_rect(neighbor)
+        if not rect:
+            return None
+        commands = list(self.history_commands)
+        start, target_index = commands.index(command), commands.index(neighbor)
+        below = 2*point[1] >= rect[1] + rect[3]
+        boundary = target_index + int(below)
+        # Inserting after removal of the source shifts later indices left.
+        final_index = boundary - int(start < boundary)
+        final_index = max(0, min(len(commands)-1, final_index))
+        return command, commands[final_index], rect, rect[3] if below else rect[1]
+
+    def clear_history_drag_preview(self):
+        for preview in (self.history_drag_image, self.history_drag_marker):
+            if preview:
+                preview.destroy()
+        self.history_drag_image = self.history_drag_marker = None
+        self.history_drag_preview_failed = False
+
+    def update_history_drag_preview(self, source, point):
+        if self.history_drag_preview_failed:
+            return
+        try:
+            if self.history_drag_image is None:
+                rect = self.history_row_rect(self.history_command_for_url(source))
+                if not rect:
+                    return
+                self.history_drag_image = HistoryDragPreview(self._menu_hwnd, rect, alpha=225)
+            image = self.history_drag_image
+            width, height = image.size
+            margin = max(8, height // 3)
+            work = get_work_area(point=point)
+            x = point[0] + margin
+            if x + width > work[2]:
+                x = point[0] - margin - width
+            x = max(work[0], min(x, work[2] - width))
+            y = point[1] + margin
+            if y + height > work[3]:
+                y = point[1] - margin - height
+            y = max(work[1], min(y, work[3] - height))
+            # Determine the slot before positioning the overlays.
+            slot = self.history_drop_slot(source, point)
+            image.show_at(x, y)
+            if not slot:
+                if self.history_drag_marker:
+                    self.history_drag_marker.hide()
+                return
+            _, _, rect, line_y = slot
+            thickness = max(2, round((rect[3]-rect[1]) / 10))
+            inset = max(2, thickness)
+            line_rect = (rect[0]+inset, line_y-thickness//2,
+                         rect[2]-inset, line_y-thickness//2+thickness)
+            size = (line_rect[2]-line_rect[0], thickness)
+            marker = self.history_drag_marker
+            if marker is None or marker.size != size:
+                if marker:
+                    marker.destroy()
+                self.history_drag_marker = HistoryDragPreview(
+                    self._menu_hwnd, line_rect, color=win32api.RGB(0, 120, 215))
+            self.history_drag_marker.show_at(line_rect[0], line_rect[1])
+        except Exception as exc:
+            self.clear_history_drag_preview()
+            self.history_drag_preview_failed = True
+            print("History drag preview:", type(exc).__name__, str(exc), flush=True)
+
+    def finish_history_left_gesture(self, source, point, dragging):
+        # Remove both preview windows before hit-testing the final location.
+        self.clear_history_drag_preview()
+        target = self.history_pointer_url(point)
+        if dragging:
+            slot = self.history_drop_slot(source, point)
+            if slot:
+                command, neighbor, _, _ = slot
+                self.move_open_history_item_to(command, neighbor, self.history_menu_window(point))
+            return
+        if source == target and source in self.history_commands.values():
+            self.history_click_selection = source
+            end_menu = ctypes.windll.user32.EndMenu
+            end_menu.argtypes = ()
+            end_menu.restype = wintypes.BOOL
+            if not end_menu():
+                self.history_click_selection = None
+
+    @contextmanager
+    def history_menu_mouse_hook(self):
+        """Track history drags before the native menu consumes the click.
+
+        The low-level left-button hook exists only while our tray menu is open.
+        It leaves all clicks outside our history rows alone. The existing
+        thread-local message hook still handles history right-clicks and is
+        also the fallback if the low-level hook cannot be installed.
+        """
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hook_type = ctypes.WINFUNCTYPE(wintypes.LPARAM, ctypes.c_int,
+                                       wintypes.WPARAM, wintypes.LPARAM)
+        call_next = user32.CallNextHookEx
+        call_next.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        call_next.restype = wintypes.LPARAM
+        set_hook = user32.SetWindowsHookExW
+        set_hook.argtypes = (ctypes.c_int, hook_type, wintypes.HINSTANCE, wintypes.DWORD)
+        set_hook.restype = wintypes.HANDLE
+        unhook = user32.UnhookWindowsHookEx
+        unhook.argtypes = (wintypes.HANDLE,)
+        unhook.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        class MSLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD),
+                        ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                        ("dwExtraInfo", ctypes.c_size_t)]
+
+        right_pressed = False
+        drag_url = None
+        drag_start = None
+        dragging = False
+        drag_x = max(4, user32.GetSystemMetrics(68))  # SM_CXDRAG
+        drag_y = max(4, user32.GetSystemMetrics(69))  # SM_CYDRAG
+
+        def left_gesture(message, point):
+            nonlocal drag_url, drag_start, dragging
+            if message in (0x0201, 0x0203, 0x00A1):  # left down
+                if self.history_context_active:
+                    return False
+                self.clear_history_drag_preview()
+                drag_url = self.history_pointer_url(point)
+                drag_start = point if drag_url else None
+                dragging = False
+                # Consume the press itself: otherwise the native menu can
+                # enter click tracking and execute the row before our drop.
+                return bool(drag_url)
+            if not drag_start or message not in (0x0200, 0x00A0, 0x0202, 0x00A2):
+                return False
+            if (abs(point[0] - drag_start[0]) >= drag_x or
+                    abs(point[1] - drag_start[1]) >= drag_y):
+                dragging = True
+            if message in (0x0202, 0x00A2):  # left up
+                source, was_dragging = drag_url, dragging
+                drag_url = drag_start = None
+                dragging = False
+                try:
+                    self.finish_history_left_gesture(source, point, was_dragging)
+                except Exception as exc:
+                    print("History drop:", type(exc).__name__, str(exc), flush=True)
+                # Always consume the matching release, even for a drop
+                # outside the list, so it cannot accidentally play a video.
+                return True
+            if dragging:
+                self.update_history_drag_preview(drag_url, point)
+            return False  # Keep the native hover highlight following the pointer.
+
+        @hook_type
+        def low_level_mouse(code, wparam, lparam):
+            try:
+                if code == 0 and lparam and wparam in (0x0200, 0x0201, 0x0202):
+                    # Avoid any hit testing on unrelated movement.
+                    if wparam != 0x0200 or drag_start is not None:
+                        msg = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                        if left_gesture(wparam, (msg.pt.x, msg.pt.y)):
+                            return 1
+            except Exception as exc:
+                print("History left mouse hook:", type(exc).__name__, str(exc), flush=True)
+            return call_next(None, code, wparam, lparam)
+
+        mouse_handle = None
+
+        @hook_type
+        def filter_message(code, wparam, lparam):
+            nonlocal right_pressed
+            try:
+                if code == 2 and lparam and not self.history_context_active:  # MSGF_MENU
+                    msg = ctypes.cast(lparam, ctypes.POINTER(wintypes.MSG)).contents
+                    point = (msg.pt.x, msg.pt.y)
+                    # A captured low-level press/release never reaches this
+                    # hook. If the low-level hook was unavailable or removed
+                    # by Windows, the menu filter still handles the gesture.
+                    if left_gesture(msg.message, point):
+                        return 1
+                    if msg.message in (0x0204, 0x0206, 0x00A4):  # right down/double-click
+                        self.clear_history_drag_preview()
+                        right_pressed = bool(self.history_url_at_point(*point))
+                        if right_pressed:
+                            return 1
+                    elif msg.message in (0x0205, 0x00A5):  # right up
+                        url = self.history_url_at_point(*point)
+                        was_pressed = right_pressed
+                        right_pressed = False
+                        if url:
+                            self.request_history_context(url, point)
+                            return 1
+                        if was_pressed:
+                            return 1
+            except Exception as exc:
+                print("History menu mouse hook:", type(exc).__name__, str(exc), flush=True)
+            return call_next(None, code, wparam, lparam)
+
+        handle = None
+        try:
+            # WH_MOUSE_LL calls back on this same tray thread, before Windows
+            # queues the mouse message for native menu tracking.
+            mouse_handle = set_hook(14, low_level_mouse, win32api.GetModuleHandle(None), 0)
+            handle = set_hook(-1, filter_message, None, kernel32.GetCurrentThreadId())
+            if not mouse_handle:
+                print("History drag hook unavailable; using the menu message hook.", flush=True)
+            if not handle:
+                print("History menu mouse hook unavailable; using native menu messages.", flush=True)
+            yield
+        finally:
+            self.clear_history_drag_preview()
+            if handle:
+                unhook(handle)
+            if mouse_handle:
+                unhook(mouse_handle)
+
+    def show_history_context(self, url, point):
+        command = self.history_command_for_url(url)
+        if command is None:
+            return
+        _, _, pinned = self.history_rows[command]
+        commands = list(self.history_commands)
+        index = commands.index(command)
+        can_move_up = index > 0 and self.history_rows[commands[index-1]][2] == pinned
+        can_move_down = index < len(commands)-1 and self.history_rows[commands[index+1]][2] == pinned
+        popup_window = self.history_menu_window(point)
+        context = win32gui.CreatePopupMenu()
+        try:
+            win32gui.AppendMenu(context, win32con.MF_STRING, 2,
+                               "Unpin from list" if pinned else "Pin to list")
+            win32gui.AppendMenu(context, win32con.MF_STRING |
+                               (0 if can_move_up else win32con.MF_GRAYED), 3, "Move up")
+            win32gui.AppendMenu(context, win32con.MF_STRING |
+                               (0 if can_move_down else win32con.MF_GRAYED), 4, "Move down")
+            win32gui.AppendMenu(context, win32con.MF_SEPARATOR, 0, "")
+            win32gui.AppendMenu(context, win32con.MF_STRING, 1, "Remove from list")
+            x, y = point
+            # TPM_RECURSE keeps the parent/History list alive.
+            selected = self.track_popup(context, self.TPM_RECURSE, x, y)
+        finally:
+            win32gui.DestroyMenu(context)
+        if selected == 1:
+            self.remove_open_history_item(url, popup_window)
+        elif selected == 2:
+            self.set_open_history_pin(command, not pinned, popup_window)
+        elif selected == 3:
+            self.move_open_history_item(command, -1, popup_window)
+        elif selected == 4:
+            self.move_open_history_item(command, 1, popup_window)
 
     @staticmethod
     def menu_text(title):
@@ -2141,12 +2744,15 @@ class HistoryTrayIcon(pystray.Icon):
         attached = False
         commands = {}
         entries = self.app.history
-        self.history_context_selected = False
+        self.history_context_active = False
+        self.history_click_selection = None
         try:
             menu = win32gui.CreatePopupMenu()
             submenu = win32gui.CreatePopupMenu()
             self.history_popup = submenu
             self.history_commands = {}
+            self.history_rows = {}
+            self.history_section_separator = None
             def item(target, id_, label, action, checked=False, enabled=True):
                 flags = win32con.MF_STRING
                 if checked:
@@ -2161,10 +2767,14 @@ class HistoryTrayIcon(pystray.Icon):
 
             item(submenu, 10, "Clear list", "history_clear", enabled=bool(entries))
             separator(submenu)
-            for index, (url, title) in enumerate(entries):
+            for index, (url, title, pinned) in enumerate(entries):
+                if index > 0 and not pinned and entries[index-1][2]:
+                    self.history_section_separator = index + 2
+                    separator(submenu)
                 id_ = 100 + index
                 self.history_commands[id_] = url
-                item(submenu, id_, self.menu_text(title), ("history_play", url))
+                self.history_rows[id_] = (url, title, pinned)
+                item(submenu, id_, self.menu_text(title), ("history_play", url), checked=pinned)
             flags = win32con.MF_POPUP | (win32con.MF_GRAYED if not entries else 0)
             win32gui.AppendMenu(menu, flags, submenu, "History")
             attached = True
@@ -2182,9 +2792,18 @@ class HistoryTrayIcon(pystray.Icon):
             except Exception:
                 pass
             x, y = win32gui.GetCursorPos()
-            selected = self.track_popup(menu, self.TPM_RIGHTALIGN | self.TPM_BOTTOMALIGN, x, y)
-            if selected in commands and not self.history_context_selected:
-                self.app.actions.put(commands[selected])
+            with self.history_menu_mouse_hook():
+                selected = self.track_popup(menu, self.TPM_RIGHTALIGN | self.TPM_BOTTOMALIGN, x, y)
+            if self.history_click_selection is not None:
+                if self.history_click_selection in self.history_commands.values():
+                    self.app.actions.put(("history_play", self.history_click_selection))
+            elif selected in commands:
+                # A removed item must never become a replay command, even
+                # if Windows reports a stale selection after an in-place edit.
+                if selected < 100:
+                    self.app.actions.put(commands[selected])
+                elif selected in self.history_commands:
+                    self.app.actions.put(("history_play", self.history_commands[selected]))
         except Exception as exc:
             print("History tray menu:", type(exc).__name__, str(exc), flush=True)
             # Preserve the ordinary tray actions if native menu creation fails.
@@ -2193,6 +2812,10 @@ class HistoryTrayIcon(pystray.Icon):
         finally:
             self.history_popup = None
             self.history_commands = {}
+            self.history_rows = {}
+            self.history_section_separator = None
+            self.history_context_active = False
+            self.history_click_selection = None
             if menu:
                 win32gui.DestroyMenu(menu)
             if submenu and not attached:
@@ -2204,22 +2827,11 @@ class HistoryTrayIcon(pystray.Icon):
         return 0
 
     def on_history_right_click(self, position, menu):
-        if not self.history_popup or int(menu) != int(self.history_popup):
-            return 0
-        selected = win32gui.GetMenuItemID(menu, position)
-        url = self.history_commands.get(selected)
-        if not url:
-            return 0
-        context = win32gui.CreatePopupMenu()
-        try:
-            win32gui.AppendMenu(context, win32con.MF_STRING, 1, "Remove from list")
-            x, y = win32gui.GetCursorPos()
-            if self.track_popup(context, self.TPM_RECURSE, x, y) == 1:
-                self.history_context_selected = True
-                self.app.actions.put(("history_remove", url))
-                ctypes.windll.user32.EndMenu()
-        finally:
-            win32gui.DestroyMenu(context)
+        # Native fallback when the system delivers the documented message.
+        if not self.history_context_active:
+            url = self.history_url_at_position(menu, position)
+            if url:
+                self.request_history_context(url, win32gui.GetCursorPos())
         return 0
 
 
@@ -2254,7 +2866,17 @@ def navigation_button_rect(hwnd):
             r = info.rgrect[2]  # minimize
             rect = (r.left, r.top, r.right, r.bottom)
             if not info.rgstate[2] & (0x8000 | 0x1 | 0x10000) and valid(rect):
-                return rect, dpi
+                # Match the spacing of the adjacent native caption buttons.
+                maximize = info.rgrect[3]
+                maximize_rect = (maximize.left, maximize.top,
+                                 maximize.right, maximize.bottom)
+                pitch = rect[2] - rect[0]
+                if not info.rgstate[3] & (0x8000 | 0x10000) and valid(maximize_rect):
+                    native_pitch = round((maximize.left + maximize.right -
+                                          r.left - r.right) / 2)
+                    if 0.75*pitch <= native_pitch <= 1.25*pitch:
+                        pitch = native_pitch
+                return rect, dpi, pitch
     except Exception:
         pass
     try:
@@ -2269,18 +2891,19 @@ def navigation_button_rect(hwnd):
             width = round((r.right-r.left)/3)
             rect = (x1, y1, x1+width, top+r.bottom)
             if valid(rect):
-                return rect, dpi
+                return rect, dpi, width
     except Exception:
         pass
     return None
 
 
-def navigation_strip_rect(minimize, dpi, window_rect):
+def navigation_strip_rect(minimize, dpi, window_rect, pitch=None):
     x1, y1, x2, y2 = minimize
-    width = x2-x1
-    gap = max(1, round(dpi/96))
+    width = pitch if pitch else x2-x1
+    # Align to the native button grid without overlapping Minimize's hit area.
+    right = min(x1, (x1+x2-width)//2)
     # Keep the original icon and a reasonable amount of the caption visible.
-    if x1-2*width-gap < window_rect[0] + round(80*dpi/96):
+    if right-2*width < window_rect[0] + round(80*dpi/96):
         return None
     # The caption-button bounds include the top DWM frame line. Leave that
     # line (and its antialiased edge) to the real browser window, whether the
@@ -2288,7 +2911,36 @@ def navigation_strip_rect(minimize, dpi, window_rect):
     inset = max(1, round(2*dpi/96))
     if y2-y1 <= inset:
         return None
-    return (x1-2*width-gap, y1+inset, x1-gap, y2)
+    return (right-2*width, y1+inset, right, y2)
+
+
+def native_menu_active(hwnd):
+    """Avoid synthetic menu initialization during the browser's menu loop."""
+    class GUITHREADINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+            ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
+            ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+            ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND),
+            ("rcCaret", wintypes.RECT),
+        ]
+
+    try:
+        thread_id, _ = win32process.GetWindowThreadProcessId(hwnd)
+        if not thread_id:
+            return True
+        info = GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(info)
+        get_info = ctypes.windll.user32.GetGUIThreadInfo
+        get_info.argtypes = (wintypes.DWORD, ctypes.POINTER(GUITHREADINFO))
+        get_info.restype = wintypes.BOOL
+        if not get_info(thread_id, ctypes.byref(info)):
+            return True
+        # GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE.
+        return bool(info.hwndMenuOwner or info.flags & 0x1C)
+    except Exception:
+        # If the menu state cannot be verified, avoid disturbing the menu.
+        return True
 
 
 def native_navigation_state(hwnd):
@@ -2540,8 +3192,13 @@ class PlayerNavigationStrip:
         if self.app.player_mode == "normal":
             self.navigation_history.observe(history_key(self.app.player_url), now)
         if now >= self.native_state_next:
-            self.native_state = native_navigation_state(self.owner)
-            self.native_state_next = now + (1.0 if self.native_state is not None else 5.0)
+            if native_menu_active(self.owner):
+                # Preserve the last known arrow states and let Brave finish
+                # tracking its menu before sending another WM_INITMENUPOPUP.
+                self.native_state_next = now + 0.25
+            else:
+                self.native_state = native_navigation_state(self.owner)
+                self.native_state_next = now + (1.0 if self.native_state is not None else 5.0)
         fallback = (self.navigation_history.availability()
                     if self.app.player_mode == "normal" else (False, False))
         self.set_enabled(self.native_state if self.native_state is not None else fallback)
@@ -2582,8 +3239,8 @@ class PlayerNavigationStrip:
                     self.rect = None
                     self.retry_at = now + 1.0
                     return
-                minimize, dpi = native
-                new_rect = navigation_strip_rect(minimize, dpi, owner_rect)
+                minimize, dpi, pitch = native
+                new_rect = navigation_strip_rect(minimize, dpi, owner_rect, pitch)
                 if not new_rect:
                     self.hide()
                     self.rect = None
@@ -3081,14 +3738,16 @@ class MiniPlayer:
         return callback
 
     def set_history(self, entries):
-        entries = tuple(entries)[:HISTORY_LIMIT]
+        entries = trim_video_history(entries)
         if entries == self.history:
-            return
+            return True
         if save_video_history(entries):
             self.history = entries
+            return True
+        return False
 
     def record_history(self, url):
-        self.set_history(recent_video_entries(self.history, url))
+        return self.set_history(recent_video_entries(self.history, url))
 
     def update_history_title(self, title):
         key = history_key(self.player_url)
@@ -3097,8 +3756,8 @@ class MiniPlayer:
         title = " ".join(title.split())
         if not title or title.lower() in ("youtube", "brave", "new tab", APP_NAME.lower()):
             return
-        self.set_history((url, title if history_key(url) == key else old_title)
-                         for url, old_title in self.history)
+        self.set_history((url, title if history_key(url) == key else old_title, pinned)
+                         for url, old_title, pinned in self.history)
 
     def observe_history_video(self, url, title=None, caption=None):
         """Record a verified change of video, not repeated metadata updates."""
@@ -3229,7 +3888,7 @@ class MiniPlayer:
     def replay_history(self, url):
         if self.pending or self.capture_pending or self.exiting or self.exit_requested:
             return
-        if not any(history_key(old) == history_key(url) for old, _ in self.history):
+        if not any(history_key(old) == history_key(url) for old, _, _ in self.history):
             return
         self.manual_timestamp_target = None
         if self.valid_player() or self.try_recover_player():
@@ -3241,6 +3900,11 @@ class MiniPlayer:
         if self.history and messagebox.askyesno(
                 APP_NAME, "Are you sure that you want to delete recent files list?",
                 parent=self.root, default=messagebox.NO):
+            clear_pinned = not any(pinned for _, _, pinned in self.history)
+            if not clear_pinned:
+                clear_pinned = messagebox.askyesno(
+                    APP_NAME, "Do you also want to delete pinned videos?",
+                    parent=self.root, default=messagebox.NO)
             if self.player_hwnd and self.player_mode == "normal":
                 try:
                     caption = win32gui.GetWindowText(self.player_hwnd).strip()
@@ -3251,11 +3915,27 @@ class MiniPlayer:
                 state = self.embed_host.state(self.embed_token)
                 if state and state.get("start_sent") and state.get("video_url"):
                     self.observe_history_video(state["video_url"], state.get("video_title"))
-            self.set_history(())
+            self.set_history(() if clear_pinned else
+                             (entry for entry in self.history if entry[2]))
 
     def remove_history(self, url):
         key = history_key(url)
         self.set_history(entry for entry in self.history if history_key(entry[0]) != key)
+
+    def pin_history(self, url, pinned):
+        key = history_key(url)
+        self.set_history((old, title, pinned if history_key(old) == key else was_pinned)
+                         for old, title, was_pinned in self.history)
+
+    def move_history(self, url, neighbor_url):
+        entries = list(self.history)
+        key, neighbor_key = history_key(url), history_key(neighbor_url)
+        index = next((i for i, entry in enumerate(entries) if history_key(entry[0]) == key), None)
+        target = next((i for i, entry in enumerate(entries) if history_key(entry[0]) == neighbor_key), None)
+        if (index is not None and target is not None and index != target
+                and entries[index][2] == entries[target][2]):
+            entries.insert(target, entries.pop(index))
+            self.set_history(entries)
 
     def track_player_window(self,hwnd,identity):
         self.managed_windows[hwnd]=identity
@@ -3452,12 +4132,12 @@ class MiniPlayer:
 
     def on_paste(self, event=None):
         try:
-            self.play(self.root.clipboard_get())
+            self.play(self.root.clipboard_get(), pasted=True)
         except tk.TclError:
             self.status.set("The clipboard does not contain a YouTube video link.")
         return "break"
 
-    def play(self, raw, replace_in_place=False):
+    def play(self, raw, replace_in_place=False, pasted=False):
         self.placement_serial+=1
         self.switch_bounds=None
         if self.pending or self.capture_pending or self.exiting or self.exit_requested:
@@ -3480,10 +4160,17 @@ class MiniPlayer:
                                            "probe_live":seconds is None,"manual":True})
                 return
             self.manual_timestamp_target = None
+        # A valid clipboard selection belongs in the XML immediately, even
+        # if Brave startup or subsequent player identification is delayed.
+        # This is separate from the manual current-time paste used to switch
+        # the layout of an already playing video.
+        saved = self.record_history(url) if pasted else False
         replacing=replace_in_place and self.valid_player()
         mode=("mini" if self.mini_fullscreen else "normal") if (not replacing or self.embedding_fallback) else self.player_mode
-        if self.launch_video(url,mode,switching=replacing):
-            self.record_history(url)
+        if self.launch_video(url,mode,switching=replacing) and not saved:
+            saved = self.record_history(url)
+        if pasted:
+            print("Pasted video history:", "saved" if saved else "not saved", flush=True)
 
     def dispose_drag_overlay(self, win):
         if win is not None:
@@ -4589,6 +5276,10 @@ class MiniPlayer:
                     self.replay_history(url)
                 elif kind == "history_remove":
                     self.remove_history(url)
+                elif kind == "history_pin":
+                    self.pin_history(*url)
+                elif kind == "history_move":
+                    self.move_history(*url)
                 continue
             if action == "history_clear":
                 self.clear_history()
