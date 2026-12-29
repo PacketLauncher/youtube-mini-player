@@ -22,7 +22,8 @@ Gal Shemesh (PacketLauncher): https://github.com/packetlauncher
 ## Changelog
 v1.0.0.1
 December 29, 2026
-- Added a History list of 40 items to the context menu; history is saved in the XML.
+- Added a History list of 40 items to the context menu; history is saved in the XML and updates when a new video is opened, including when auto-play is ON.
+- Added Back and Forward arrow buttons to the title bar for navigating videos back and forth.
 
 v1.0.0.0
 December 28, 2026

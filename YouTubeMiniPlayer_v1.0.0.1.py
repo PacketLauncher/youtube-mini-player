@@ -1,12 +1,3 @@
-"""
-YouTube Mini Player v029 - Brave app-mode proof of concept for Windows.
-
-Install: py -m pip install pywin32 pystray pillow psutil tkinterdnd2 uiautomation
-Run:     py YouTubeMiniPlayer_v029.py
-
-The video is played by Brave itself using its normal browser profile/settings.
-No video downloader, proxy, ad filter, or separate media engine is included.
-"""
 import os
 import sys
 
@@ -62,7 +53,7 @@ except ImportError as exc:
 auto = None
 
 APP_NAME = "YouTube Mini Player"
-VERSION = "v029"
+VERSION = "v034"
 WINDOW_CLASS = "Chrome_WidgetWin_1"
 # Stable across versioned scripts and future packaged executables.
 INSTANCE_MUTEX = r"Local\YouTubeMiniPlayer.3df690fa-1c6d-44d4-bbc2-e2f9b2a7a75a"
@@ -1358,6 +1349,214 @@ def read_media_session(hwnd,identity):
         return None
 
 
+def history_renderer_windows(hwnd):
+    """Restrict all accessibility queries to the mini-player's own renderer."""
+    renderers = []
+    def collect(child, _):
+        try:
+            if win32gui.GetClassName(child) == "Chrome_RenderWidgetHostHWND":
+                renderers.append(child)
+        except Exception:
+            pass
+        return True
+    try:
+        win32gui.EnumChildWindows(hwnd, collect, None)
+    except Exception:
+        pass
+    return sorted(renderers, key=lambda child: not win32gui.IsWindowVisible(child))
+
+
+def history_document_url(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        # A document value can be a watch URL, but never a thumbnail or
+        # recommendation. Reject non-URL text, even if it resembles a title.
+        if not value.strip().lower().startswith(("http://", "https://")):
+            return None
+        return youtube_url(value)
+    except ValueError:
+        return None
+
+
+def history_document_matches(name, caption):
+    name = str(name or "").strip()
+    return (not name.lower().removesuffix(" - brave").endswith(" - youtube")
+            or media_title_key(name) == media_title_key(caption))
+
+
+def history_msaa_url(hwnd, caption, active, diagnostics):
+    """Use Chromium's MSAA document accValue instead of the UIA bridge."""
+    try:
+        import comtypes
+        from comtypes import GUID as COM_GUID, COMMETHOD, HRESULT, BSTR
+        from comtypes.automation import IDispatch, VARIANT
+        from ctypes import POINTER, byref, c_long
+
+        class HistoryAccessible(IDispatch):
+            _iid_ = COM_GUID("{618736E0-3C3D-11CF-810C-00AA00389B71}")
+            # IAccessible's first seven slots after IDispatch. Names are
+            # local; declarations preserve the native vtable and ABI.
+            _methods_ = [
+                COMMETHOD([], HRESULT, "AccParent", (["out"], POINTER(POINTER(IDispatch)), "parent")),
+                COMMETHOD([], HRESULT, "AccChildCount", (["out"], POINTER(c_long), "count")),
+                COMMETHOD([], HRESULT, "AccChild", (["in"], VARIANT, "child"),
+                          (["out"], POINTER(POINTER(IDispatch)), "dispatch")),
+                COMMETHOD([], HRESULT, "AccName", (["in"], VARIANT, "child"),
+                          (["out"], POINTER(BSTR), "name")),
+                COMMETHOD([], HRESULT, "AccValue", (["in"], VARIANT, "child"),
+                          (["out"], POINTER(BSTR), "value")),
+                COMMETHOD([], HRESULT, "AccDescription", (["in"], VARIANT, "child"),
+                          (["out"], POINTER(BSTR), "description")),
+                COMMETHOD([], HRESULT, "AccRole", (["in"], VARIANT, "child"),
+                          (["out"], POINTER(VARIANT), "role")),
+            ]
+
+        oleacc = ctypes.OleDLL("oleacc")
+        get_object = oleacc.AccessibleObjectFromWindow
+        get_object.argtypes = (wintypes.HWND, wintypes.DWORD, POINTER(COM_GUID),
+                               POINTER(POINTER(HistoryAccessible)))
+        get_object.restype = HRESULT
+        accessible_children = oleacc.AccessibleChildren
+        accessible_children.argtypes = (POINTER(HistoryAccessible), c_long, c_long,
+                                        POINTER(VARIANT), POINTER(c_long))
+        accessible_children.restype = HRESULT
+        roots = history_renderer_windows(hwnd) + [hwnd]
+        deadline = time.monotonic() + 5.0
+        documents = 0
+        for root in roots:
+            if not active() or time.monotonic() >= deadline:
+                break
+            try:
+                acc = POINTER(HistoryAccessible)()
+                # OBJID_CLIENT, IID_IAccessible. Does not activate the window.
+                get_object(root, 0xFFFFFFFC, byref(HistoryAccessible._iid_), byref(acc))
+                if not acc:
+                    continue
+            except Exception:
+                continue
+            nodes = deque([acc])
+            visited = 0
+            while nodes and visited < 120 and time.monotonic() < deadline and active():
+                node = nodes.popleft()
+                visited += 1
+                try:
+                    role = node.AccRole(VARIANT(0))
+                    role = getattr(role, "value", role)
+                    # ROLE_SYSTEM_DOCUMENT. A document without a URL is not
+                    # traversed, so embedded frames/links cannot be selected.
+                    if role == 0x0F:
+                        documents += 1
+                        name = node.AccName(VARIANT(0))
+                        if history_document_matches(name, caption):
+                            url = history_document_url(node.AccValue(VARIANT(0)))
+                            if url:
+                                diagnostics.append("MSAA document URL")
+                                return url
+                        continue
+                    count = min(100, max(0, int(node.AccChildCount())))
+                    if not count:
+                        continue
+                    items = (VARIANT * count)()
+                    obtained = c_long()
+                    accessible_children(node, 0, count, items, byref(obtained))
+                    for i in range(min(count, max(0, obtained.value))):
+                        try:
+                            # Only object children can be web documents.
+                            if items[i].vt != 9:  # VT_DISPATCH
+                                continue
+                            child = items[i].value
+                            interface = getattr(child, "_comobj", child)
+                            nodes.append(interface.QueryInterface(HistoryAccessible))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        diagnostics.append("MSAA documents=" + str(documents))
+    except Exception as exc:
+        diagnostics.append("MSAA " + type(exc).__name__)
+    return None
+
+
+def history_uia_url(hwnd, caption, active, diagnostics):
+    global auto
+    try:
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            deadline = time.monotonic() + 4.0
+            documents = 0
+            roots = history_renderer_windows(hwnd) + [hwnd]
+            for root in roots:
+                if not active() or time.monotonic() >= deadline:
+                    break
+                try:
+                    nodes = deque([auto.ControlFromHandle(root)])
+                except Exception:
+                    continue
+                count = 0
+                while nodes and count < 240 and time.monotonic() < deadline and active():
+                    node = nodes.popleft()
+                    count += 1
+                    try:
+                        if (node.ControlTypeName == "DocumentControl" or
+                                str(getattr(node, "AutomationId", "")).lower() == "rootwebarea"):
+                            documents += 1
+                            if not history_document_matches(node.Name, caption):
+                                continue
+                            candidates = []
+                            for prop in (30045, 30093):
+                                try:
+                                    candidates.append(node.GetPropertyValue(prop))
+                                except Exception:
+                                    pass
+                            for attr in ("Name", "HelpText", "FullDescription"):
+                                try:
+                                    candidates.append(getattr(node, attr))
+                                except Exception:
+                                    pass
+                            for method in ("GetValuePattern", "GetLegacyIAccessiblePattern"):
+                                try:
+                                    pattern = getattr(node, method)()
+                                    if pattern:
+                                        candidates.append(pattern.Value)
+                                except Exception:
+                                    pass
+                            for value in candidates:
+                                url = history_document_url(value)
+                                if url:
+                                    diagnostics.append("UIA document URL")
+                                    return url
+                            continue
+                        nodes.extend(node.GetChildren())
+                    except Exception:
+                        pass
+            diagnostics.append("UIA documents=" + str(documents))
+    except Exception as exc:
+        diagnostics.append("UIA " + type(exc).__name__)
+    return None
+
+
+def history_probe_worker_main(args):
+    """Read only the mini-player's document URL, without sending input."""
+    hwnd, pid, created, parent_pid = int(args[0]), int(args[1]), float(args[2]), int(args[3])
+    output = Path(args[4])
+    identity = (pid, created)
+    def active():
+        return psutil.pid_exists(parent_pid) and window_identity(hwnd) == identity
+    if not active():
+        return
+    caption = win32gui.GetWindowText(hwnd).strip()
+    diagnostics = ["renderer windows=" + str(len(history_renderer_windows(hwnd)))]
+    url = history_msaa_url(hwnd, caption, active, diagnostics)
+    if not url and active():
+        url = history_uia_url(hwnd, caption, active, diagnostics)
+    if active() and win32gui.GetWindowText(hwnd).strip() == caption:
+        temp = output.with_suffix(".tmp")
+        temp.write_text(json.dumps({"url": url, "caption": caption,
+                                    "diagnostics": "; ".join(diagnostics)}), encoding="utf-8")
+        os.replace(temp, output)
+
+
 def capture_worker_main(args):
     global auto
     hwnd,pid,created,parent_pid=int(args[0]),int(args[1]),float(args[2]),int(args[3])
@@ -1776,8 +1975,10 @@ class EmbedRequestHandler(BaseHTTPRequestHandler):
             state["playback_state"] = playback_state
             state["reported_at"] = time.monotonic()
             if video_url:
+                if history_key(video_url) != history_key(state["video_url"]):
+                    state["video_title"] = ""
                 state["video_url"] = video_url
-            if title:
+            if title and video_url:
                 state["video_title"] = title
             command = {"attached":state["attached"],"want_play":state["want_play"],
                        "start_seconds":state["start_seconds"],"generation":state["generation"],
@@ -2022,6 +2223,550 @@ class HistoryTrayIcon(pystray.Icon):
         return 0
 
 
+def navigation_button_rect(hwnd):
+    """Find the native caption-button strip in physical screen coordinates."""
+    user32 = ctypes.windll.user32
+    left, top, right, bottom = physical_window_rect(hwnd)
+    dpi = user32.GetDpiForWindow(hwnd) or 96
+    scale = dpi / 96.0
+
+    def valid(rect):
+        x1, y1, x2, y2 = rect
+        return (left <= x1 < x2 <= right and top <= y1 < y2 <= bottom
+                and 18*scale <= x2-x1 <= 85*scale
+                and 12*scale <= y2-y1 <= 55*scale and y1-top <= 22*scale
+                and right-x2 <= 175*scale)
+
+    # Chromium uses the Windows caption layout for its app-mode frame. The
+    # title-bar info exposes individual native caption button rectangles.
+    class TITLEBARINFOEX(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcTitleBar", wintypes.RECT),
+                    ("rgstate", wintypes.DWORD * 6), ("rgrect", wintypes.RECT * 6)]
+    try:
+        info = TITLEBARINFOEX()
+        info.cbSize = ctypes.sizeof(info)
+        send = user32.SendMessageTimeoutW
+        send.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                         wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t))
+        send.restype = wintypes.LPARAM
+        result = ctypes.c_size_t()
+        if send(hwnd, 0x033F, 0, ctypes.addressof(info), 2, 40, ctypes.byref(result)):
+            r = info.rgrect[2]  # minimize
+            rect = (r.left, r.top, r.right, r.bottom)
+            if not info.rgstate[2] & (0x8000 | 0x1 | 0x10000) and valid(rect):
+                return rect, dpi
+    except Exception:
+        pass
+    try:
+        r = wintypes.RECT()
+        dwm = ctypes.windll.dwmapi.DwmGetWindowAttribute
+        dwm.argtypes = (wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD)
+        dwm.restype = ctypes.c_long
+        # DWMWA_CAPTION_BUTTON_BOUNDS describes the three caption buttons
+        # relative to the HWND, including any invisible resize border.
+        if dwm(hwnd, 5, ctypes.byref(r), ctypes.sizeof(r)) == 0:
+            x1, y1 = left+r.left, top+r.top
+            width = round((r.right-r.left)/3)
+            rect = (x1, y1, x1+width, top+r.bottom)
+            if valid(rect):
+                return rect, dpi
+    except Exception:
+        pass
+    return None
+
+
+def navigation_strip_rect(minimize, dpi, window_rect):
+    x1, y1, x2, y2 = minimize
+    width = x2-x1
+    gap = max(1, round(dpi/96))
+    # Keep the original icon and a reasonable amount of the caption visible.
+    if x1-2*width-gap < window_rect[0] + round(80*dpi/96):
+        return None
+    # The caption-button bounds include the top DWM frame line. Leave that
+    # line (and its antialiased edge) to the real browser window, whether the
+    # frame is focused or inactive.
+    inset = max(1, round(2*dpi/96))
+    if y2-y1 <= inset:
+        return None
+    return (x1-2*width-gap, y1+inset, x1-gap, y2)
+
+
+def native_navigation_state(hwnd):
+    """Read Brave's native navigation command states if it exposes them.
+
+    Refresh the menu state without displaying/opening a menu. Chromium builds
+    that use a Views-only system menu will not expose these command IDs.
+    """
+    try:
+        user32 = ctypes.windll.user32
+        get_menu = user32.GetSystemMenu
+        get_menu.argtypes = (wintypes.HWND, wintypes.BOOL)
+        get_menu.restype = wintypes.HMENU
+        state = user32.GetMenuState
+        state.argtypes = (wintypes.HMENU, wintypes.UINT, wintypes.UINT)
+        state.restype = wintypes.UINT
+        send = user32.SendMessageTimeoutW
+        send.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                         wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                         ctypes.POINTER(ctypes.c_size_t))
+        send.restype = wintypes.LPARAM
+        menu = get_menu(hwnd, False)
+        if not menu:
+            return None
+        # No menu is ever shown. Ask the browser's native system-menu handler
+        # to update the command states, using a short cross-process timeout.
+        result = ctypes.c_size_t()
+        if not send(hwnd, 0x0117, menu, 1 << 16, 2, 30, ctypes.byref(result)):
+            return None
+        menu = get_menu(hwnd, False)
+        if not menu:
+            return None
+        # Stable Chromium command IDs: IDC_BACK, IDC_FORWARD.
+        flags = [state(menu, command, 0) for command in (33000, 33001)]
+        if any(value == 0xFFFFFFFF for value in flags):
+            return None
+        return tuple(not bool(value & 0x03) for value in flags)
+    except Exception:
+        return None
+
+
+class PlayerNavigationHistory:
+    """In-memory per-window fallback when native command states are unavailable."""
+    def __init__(self):
+        self.pages = []
+        self.index = -1
+        self.observed = None
+        self.expected = None
+        self.confirmed_index = -1
+        self.deadline = 0.0
+
+    def observe(self, key, now):
+        if self.expected is not None and now >= self.deadline:
+            # An ignored or failed command must not leave an optimistic cursor.
+            self.index = self.confirmed_index
+            self.expected = None
+        if not key or key == self.observed:
+            return
+        self.observed = key
+        if self.expected is not None and self.pages[self.expected] == key:
+            self.index = self.expected
+        else:
+            # If navigation came from the keyboard or the browser's own menu,
+            # recognize an adjacent existing entry when possible.
+            self.index = self.confirmed_index
+            if self.index > 0 and self.pages[self.index-1] == key:
+                self.index -= 1
+            elif self.index+1 < len(self.pages) and self.pages[self.index+1] == key:
+                self.index += 1
+            else:
+                self.pages = self.pages[:self.index+1] + [key]
+                self.index = len(self.pages)-1
+        self.confirmed_index = self.index
+        self.expected = None
+
+    def availability(self):
+        return self.index > 0, 0 <= self.index < len(self.pages)-1
+
+    def requested(self, direction, now):
+        target = self.index + (-1 if direction == 0 else 1)
+        if 0 <= target < len(self.pages):
+            self.index = self.expected = target
+            self.deadline = now + 30.0
+
+
+class PlayerNavigationStrip:
+    """Two small, non-activating, owned Win32 caption buttons.
+
+    The controls belong to this process, not the browser. A normal owned
+    popup follows its owner's z order, without making the player topmost.
+    """
+    WM_MOUSELEAVE = 0x02A3
+    WM_APPCOMMAND = 0x0319
+    WS_EX_NOACTIVATE = 0x08000000
+
+    class TOOLINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("uFlags", wintypes.UINT),
+                    ("hwnd", wintypes.HWND), ("uId", ctypes.c_size_t),
+                    ("rect", wintypes.RECT), ("hinst", wintypes.HINSTANCE),
+                    ("lpszText", wintypes.LPWSTR), ("lParam", wintypes.LPARAM),
+                    ("lpReserved", wintypes.LPVOID)]
+
+    class TRACKMOUSEEVENT(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("hwndTrack", wintypes.HWND), ("dwHoverTime", wintypes.DWORD)]
+
+    def __init__(self, app):
+        self.app = app
+        self.hwnd = self.tooltip = None
+        self.owner = self.identity = None
+        self.rect = self.owner_rect = None
+        self.minimize_rect = None
+        self.caption_background = None
+        self.caption_sample_next = 0.0
+        self.hover = -1
+        self.pressed = -1
+        self.enabled = (False, False)
+        self.navigation_history = PlayerNavigationHistory()
+        self.native_state = None
+        self.native_state_next = 0.0
+        self.dark = None
+        self.dpi = 96
+        self.geometry_key = None
+        self.retry_at = 0.0
+        self.last_warning = False
+        self.labels = [ctypes.create_unicode_buffer("Back (Alt+Left)"),
+                       ctypes.create_unicode_buffer("Forward (Alt+Right)")]
+        self.class_name = "YouTubeMiniPlayerNavigationStrip"
+        self.instance = win32api.GetModuleHandle(None)
+        self.window_class = win32gui.WNDCLASS()
+        self.window_class.hInstance = self.instance
+        self.window_class.lpszClassName = self.class_name
+        self.window_class.lpfnWndProc = self.wndproc
+        self.window_class.hCursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
+        self.window_class.hbrBackground = 0
+        self.atom = None
+
+    def create(self, owner, identity):
+        self.destroy()
+        if self.atom is None:
+            self.atom = win32gui.RegisterClass(self.window_class)
+        self.owner, self.identity = owner, identity
+        self.hwnd = win32gui.CreateWindowEx(
+            win32con.WS_EX_TOOLWINDOW | self.WS_EX_NOACTIVATE,
+            self.class_name, "", win32con.WS_POPUP,
+            0, 0, 1, 1, owner, 0, self.instance, None)
+        # Suppress the companion HWND's own DWM frame; the real player's
+        # active/inactive frame must remain uninterrupted. Older Windows
+        # versions simply ignore these unsupported attributes.
+        try:
+            dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            dwm.argtypes = (wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD)
+            dwm.restype = ctypes.c_long
+            no_border = wintypes.DWORD(0xFFFFFFFE)  # DWMWA_COLOR_NONE
+            square = wintypes.DWORD(1)  # DWMWCP_DONOTROUND
+            dwm(self.hwnd, 34, ctypes.byref(no_border), ctypes.sizeof(no_border))
+            dwm(self.hwnd, 33, ctypes.byref(square), ctypes.sizeof(square))
+        except Exception:
+            pass
+        self.create_tooltip()
+
+    def create_tooltip(self):
+        try:
+            class ICC(ctypes.Structure):
+                _fields_ = [("dwSize", wintypes.DWORD), ("dwICC", wintypes.DWORD)]
+            info = ICC(ctypes.sizeof(ICC), 0xFF)
+            ctypes.windll.comctl32.InitCommonControlsEx(ctypes.byref(info))
+            self.tooltip = win32gui.CreateWindowEx(
+                win32con.WS_EX_TOOLWINDOW | self.WS_EX_NOACTIVATE,
+                "tooltips_class32", "", win32con.WS_POPUP | 0x01 | 0x02,
+                0, 0, 0, 0, self.hwnd, 0, self.instance, None)
+            # TTF_SUBCLASS relays only the messages from our two controls.
+            for i in range(2):
+                ti = self.tool_info(i, 1, 1)
+                win32gui.SendMessage(self.tooltip, 0x0432, 0, ctypes.addressof(ti))  # TTM_ADDTOOLW
+            win32gui.SendMessage(self.tooltip, 0x0403, 3, 600)  # initial delay
+            win32gui.SendMessage(self.tooltip, 0x0401, 1, 0)  # TTM_ACTIVATE
+        except Exception:
+            if self.tooltip:
+                try:
+                    win32gui.DestroyWindow(self.tooltip)
+                except Exception:
+                    pass
+            self.tooltip = None
+
+    def tool_info(self, i, width, height):
+        ti = self.TOOLINFO()
+        ti.cbSize = ctypes.sizeof(ti)
+        ti.uFlags = 0x10  # TTF_SUBCLASS
+        ti.hwnd = self.hwnd
+        ti.uId = i+1
+        ti.rect = wintypes.RECT(i*width//2, 0, (i+1)*width//2, height)
+        ti.lpszText = ctypes.cast(self.labels[i], wintypes.LPWSTR)
+        return ti
+
+    def update_tooltip(self, width, height):
+        if self.tooltip:
+            for i in range(2):
+                ti = self.tool_info(i, width, height)
+                win32gui.SendMessage(self.tooltip, 0x0434, 0, ctypes.addressof(ti))  # TTM_NEWTOOLRECTW
+
+    def destroy(self):
+        self.hide()
+        for target in (self.tooltip, self.hwnd):
+            if target:
+                try:
+                    if win32gui.IsWindow(target):
+                        win32gui.DestroyWindow(target)
+                except Exception:
+                    pass
+        self.tooltip = self.hwnd = None
+        self.owner = self.identity = None
+        self.rect = self.owner_rect = self.geometry_key = None
+        self.minimize_rect = None
+        self.caption_background = None
+        self.caption_sample_next = 0.0
+        self.enabled = (False, False)
+        self.navigation_history = PlayerNavigationHistory()
+        self.native_state = None
+        self.native_state_next = 0.0
+
+    def hide(self):
+        if self.hwnd:
+            try:
+                if self.tooltip:
+                    win32gui.SendMessage(self.tooltip, 0x041C, 0, 0)  # TTM_POP
+                if win32gui.IsWindowVisible(self.hwnd):
+                    win32gui.ShowWindow(self.hwnd, win32con.SW_HIDE)
+            except Exception:
+                pass
+        self.hover = self.pressed = -1
+
+    def set_enabled(self, enabled):
+        enabled = tuple(bool(v) for v in enabled)
+        if enabled == self.enabled:
+            return
+        self.enabled = enabled
+        if self.hover >= 0 and not enabled[self.hover]:
+            self.hover = -1
+        if self.pressed >= 0 and not enabled[self.pressed]:
+            self.pressed = -1
+        if self.hwnd:
+            win32gui.InvalidateRect(self.hwnd, None, False)
+
+    def refresh_navigation_state(self, now):
+        # Only normal-mode video navigation represents actual watch-page
+        # navigation. Embedded in-place video replacements are not browser
+        # Back/Forward entries and must not enable the fallback.
+        if self.app.player_mode == "normal":
+            self.navigation_history.observe(history_key(self.app.player_url), now)
+        if now >= self.native_state_next:
+            self.native_state = native_navigation_state(self.owner)
+            self.native_state_next = now + (1.0 if self.native_state is not None else 5.0)
+        fallback = (self.navigation_history.availability()
+                    if self.app.player_mode == "normal" else (False, False))
+        self.set_enabled(self.native_state if self.native_state is not None else fallback)
+
+    def sync(self):
+        app = self.app
+        hwnd, identity = app.player_hwnd, app.player_identity
+        if (not hwnd or app.pending or app.capture_pending or app.exiting or
+                app.exit_requested or
+                not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd)
+                or win32gui.IsIconic(hwnd)):
+            self.hide()
+            if hwnd != self.owner:
+                self.destroy()
+            return
+        now = time.monotonic()
+        if now < self.retry_at:
+            return
+        try:
+            if ((hwnd, identity) != (self.owner, self.identity) or not self.hwnd
+                    or not win32gui.IsWindow(self.hwnd)):
+                if window_identity(hwnd) != identity:
+                    self.destroy()
+                    return
+                self.create(hwnd, identity)
+            self.refresh_navigation_state(now)
+            owner_rect = physical_window_rect(hwnd)
+            if not win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_CAPTION:
+                self.hide()
+                self.geometry_key = None
+                return
+            dpi = ctypes.windll.user32.GetDpiForWindow(hwnd) or 96
+            geometry_key = (owner_rect, dpi, is_window_maximized(hwnd))
+            if geometry_key != self.geometry_key or not self.rect:
+                native = navigation_button_rect(hwnd)
+                if not native:
+                    self.hide()
+                    self.rect = None
+                    self.retry_at = now + 1.0
+                    return
+                minimize, dpi = native
+                new_rect = navigation_strip_rect(minimize, dpi, owner_rect)
+                if not new_rect:
+                    self.hide()
+                    self.rect = None
+                    self.retry_at = now + 1.0
+                    return
+                self.rect, self.dpi = new_rect, dpi
+                self.minimize_rect = minimize
+                self.caption_sample_next = 0.0
+                self.owner_rect, self.geometry_key = owner_rect, geometry_key
+                x, y, r, b = self.rect
+                self.update_tooltip(r-x, b-y)
+                place_physical_window(self.hwnd, self.rect, 0,
+                    win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
+                win32gui.InvalidateRect(self.hwnd, None, True)
+            elif not win32gui.IsWindowVisible(self.hwnd):
+                win32gui.ShowWindow(self.hwnd, win32con.SW_SHOWNOACTIVATE)
+            dark = bool(app.drop_dark)
+            if self.dark != dark:
+                self.dark = dark
+                self.caption_background = None
+                self.caption_sample_next = 0.0
+                win32gui.InvalidateRect(self.hwnd, None, True)
+            self.sample_caption_background(now)
+        except Exception as exc:
+            self.destroy()
+            self.retry_at = now + 2.0
+            if not self.last_warning:
+                self.last_warning = True
+                print("Navigation buttons:",type(exc).__name__,str(exc),flush=True)
+
+    def sample_caption_background(self, now):
+        """Match the browser's own caption color, including its inactive state."""
+        if not self.minimize_rect or now < self.caption_sample_next:
+            return
+        self.caption_sample_next = now + 0.5
+        x1, y1, x2, y2 = self.minimize_rect
+        try:
+            mx, my = win32gui.GetCursorPos()
+            # Don't mistake Minimize's hover fill for the normal caption.
+            if x1 <= mx < x2 and y1 <= my < y2:
+                return
+            # Sample plain pixels to the sides of the native button glyph.
+            # Only read pixels currently visible on the verified mini-player;
+            # never use an overlapping application's color.
+            points = [(x1+(x2-x1)*a//10, y1+(y2-y1)*b//10)
+                      for a, b in ((2, 3), (2, 7), (8, 3), (8, 7))]
+            if not all(point_window(self.owner, point) for point in points):
+                return
+            dc = win32gui.GetDC(0)
+            try:
+                colors = [win32gui.GetPixel(dc, x, y) for x, y in points]
+            finally:
+                win32gui.ReleaseDC(0, dc)
+            if any(color == -1 or color == 0xFFFFFFFF for color in colors):
+                return
+            channels = [((c & 255), ((c >> 8) & 255), ((c >> 16) & 255)) for c in colors]
+            if any(max(row[i] for row in channels)-min(row[i] for row in channels)>8
+                   for i in range(3)):
+                return
+            rgb = tuple(round(sum(row[i] for row in channels)/len(channels)) for i in range(3))
+            color = self.rgb(*rgb)
+            if color != self.caption_background:
+                self.caption_background = color
+                win32gui.InvalidateRect(self.hwnd, None, False)
+        except Exception:
+            # Use the theme-aware default if the platform cannot sample it.
+            pass
+
+    @staticmethod
+    def rgb(r, g, b):
+        return win32api.RGB(r, g, b)
+
+    def paint(self, hwnd):
+        dc, ps = win32gui.BeginPaint(hwnd)
+        try:
+            _, _, width, height = win32gui.GetClientRect(hwnd)
+            dark = bool(self.dark)
+            base = self.caption_background
+            if base is None:
+                base = self.rgb(29, 30, 35) if dark else self.rgb(245, 245, 245)
+            highlight = self.rgb(62, 62, 65) if dark else self.rgb(222, 222, 222)
+            pressed = self.rgb(80, 80, 83) if dark else self.rgb(207, 207, 207)
+            fg = self.rgb(245, 245, 245) if dark else self.rgb(35, 35, 35)
+            disabled_fg = self.rgb(108, 108, 111) if dark else self.rgb(166, 166, 166)
+            for i in range(2):
+                x1, x2 = i*width//2, (i+1)*width//2
+                enabled = self.enabled[i]
+                col = (pressed if self.pressed==i else (highlight if self.hover==i else base)) if enabled else base
+                brush = win32gui.CreateSolidBrush(col)
+                try:
+                    win32gui.FillRect(dc, (x1, 0, x2, height), brush)
+                finally:
+                    win32gui.DeleteObject(brush)
+                cx, cy = (x1+x2)//2, height//2
+                radius = max(3, round(5*self.dpi/96))
+                shaft = max(radius, round(7*self.dpi/96))
+                direction = -1 if i==0 else 1
+                pen = win32gui.CreatePen(win32con.PS_SOLID, max(1, round(self.dpi/96)),
+                                         fg if enabled else disabled_fg)
+                old = win32gui.SelectObject(dc, pen)
+                try:
+                    tip = cx + direction*shaft
+                    win32gui.MoveToEx(dc, cx-direction*shaft, cy)
+                    win32gui.LineTo(dc, tip, cy)
+                    win32gui.MoveToEx(dc, tip-direction*radius, cy-radius)
+                    win32gui.LineTo(dc, tip, cy)
+                    win32gui.LineTo(dc, tip-direction*radius, cy+radius)
+                finally:
+                    win32gui.SelectObject(dc, old)
+                    win32gui.DeleteObject(pen)
+        finally:
+            win32gui.EndPaint(hwnd, ps)
+
+    def index_at(self, hwnd, lparam):
+        x = ctypes.c_short(lparam & 0xffff).value
+        y = ctypes.c_short((lparam >> 16) & 0xffff).value
+        _, _, w, h = win32gui.GetClientRect(hwnd)
+        if 0 <= x < w and 0 <= y < h:
+            return int(x >= w//2)
+        return -1
+
+    def navigate(self, index):
+        hwnd = self.owner
+        if (index not in (0, 1) or not self.enabled[index] or not hwnd or self.app.pending or
+                self.app.capture_pending or self.app.player_hwnd != hwnd or
+                window_identity(hwnd) != self.identity):
+            return
+        # APPCOMMAND_BROWSER_BACKWARD / FORWARD: scoped to this app HWND.
+        # No synthetic keyboard input, global shortcut, clipboard or history.
+        win32gui.PostMessage(hwnd, self.WM_APPCOMMAND, hwnd, (index+1)<<16)
+        now = time.monotonic()
+        if self.app.player_mode == "normal":
+            self.navigation_history.requested(index, now)
+        if self.native_state is None:
+            self.set_enabled(self.navigation_history.availability())
+        self.native_state_next = 0.0
+        # Promptly ask the existing passive history reader to confirm the
+        # navigation, without waiting for its ordinary periodic interval.
+        self.app.history_probe_next = min(self.app.history_probe_next, now + 0.4)
+
+    def wndproc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == win32con.WM_PAINT:
+                self.paint(hwnd)
+                return 0
+            if msg == win32con.WM_ERASEBKGND:
+                return 1
+            if msg == win32con.WM_MOUSEACTIVATE:
+                return 3  # MA_NOACTIVATE (still deliver clicks)
+            if msg == win32con.WM_MOUSEMOVE:
+                index = self.index_at(hwnd, lparam)
+                if index >= 0 and not self.enabled[index]:
+                    index = -1
+                if index != self.hover:
+                    self.hover = index
+                    win32gui.InvalidateRect(hwnd, None, False)
+                    tme = self.TRACKMOUSEEVENT(ctypes.sizeof(self.TRACKMOUSEEVENT), 2, hwnd, 0)
+                    ctypes.windll.user32.TrackMouseEvent(ctypes.byref(tme))
+                return 0
+            if msg == self.WM_MOUSELEAVE:
+                self.hover = self.pressed = -1
+                win32gui.InvalidateRect(hwnd, None, False)
+                return 0
+            if msg == win32con.WM_LBUTTONDOWN:
+                self.pressed = self.index_at(hwnd, lparam)
+                if self.pressed >= 0 and not self.enabled[self.pressed]:
+                    self.pressed = -1
+                win32gui.InvalidateRect(hwnd, None, False)
+                return 0
+            if msg == win32con.WM_LBUTTONUP:
+                index = self.index_at(hwnd, lparam)
+                if index >= 0 and index == self.pressed:
+                    self.navigate(index)
+                self.pressed = -1
+                win32gui.InvalidateRect(hwnd, None, False)
+                return 0
+        except Exception as exc:
+            if not self.last_warning:
+                self.last_warning = True
+                print("Navigation buttons:",type(exc).__name__,str(exc),flush=True)
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+
 class MiniPlayer:
     def __init__(self):
         self.root = TkinterDnD.Tk()
@@ -2031,7 +2776,16 @@ class MiniPlayer:
         self.root.attributes("-topmost", True)  # Only the drop target; the player remains normal.
         self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw)
         self.actions = queue.Queue()
+        self.navigation_strip = PlayerNavigationStrip(self)
         self.history = load_video_history()
+        self.history_probe = None
+        self.history_probe_dir = None
+        self.history_probe_window = None
+        self.history_probe_deadline = 0.0
+        self.history_probe_next = 0.0
+        self.history_probe_caption = None
+        self.history_probe_failed_caption = None
+        self.history_clear_caption = None
         self.brave = find_brave()
         self.player_hwnd = None
         self.player_identity = None
@@ -2160,6 +2914,7 @@ class MiniPlayer:
         self.tray_thread.start()
         self.root.after(100, self.tick)
         self.root.after(15, self.poll_link_drag)
+        self.root.after(100, self.poll_navigation_strip)
 
     def refresh_drop_appearance(self, force=False):
         dpi = window_dpi(self.root)
@@ -2345,6 +3100,132 @@ class MiniPlayer:
         self.set_history((url, title if history_key(url) == key else old_title)
                          for url, old_title in self.history)
 
+    def observe_history_video(self, url, title=None, caption=None):
+        """Record a verified change of video, not repeated metadata updates."""
+        key = history_key(url)
+        if not key:
+            return
+        if key != history_key(self.player_url):
+            # Normal playback may have advanced while the list was being cleared.
+            suppress = (caption is not None and self.history_clear_caption == caption)
+            self.history_clear_caption = None
+            self.player_url = youtube_url(url)
+            self.original_title = caption
+            if not suppress:
+                self.record_history(self.player_url)
+            print("Current video changed:", key, flush=True)
+        elif caption is not None:
+            self.original_title = caption
+            if self.history_clear_caption == caption:
+                self.history_clear_caption = None
+        if title:
+            self.update_history_title(title)
+
+    def stop_history_probe(self):
+        process, directory = self.history_probe, self.history_probe_dir
+        self.history_probe = self.history_probe_dir = None
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    process.terminate()
+            except Exception:
+                pass
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def reset_history_probe(self):
+        self.stop_history_probe()
+        self.history_probe_window = None
+        self.history_probe_caption = None
+        self.history_probe_failed_caption = None
+        self.history_probe_next = 0.0
+        self.history_clear_caption = None
+
+    def poll_normal_history(self, hwnd, caption):
+        # Detached UIA helper: a slow COM provider cannot stall Tk or playback.
+        # Probe promptly on caption changes, with a periodic check for different
+        # videos with identical titles. All results are checked against the HWND.
+        identity = self.player_identity
+        window = (hwnd, identity)
+        if self.history_probe_window != window:
+            self.reset_history_probe()
+            self.history_probe_window = window
+        now = time.monotonic()
+        if caption != self.history_probe_caption:
+            self.stop_history_probe()
+            self.history_probe_caption = caption
+            self.history_probe_next = now + 0.8
+            if self.history_clear_caption != caption:
+                self.history_clear_caption = None
+        if self.history_probe is not None:
+            code = self.history_probe.poll()
+            if code is None and now < self.history_probe_deadline:
+                return
+            result = {}
+            try:
+                result = json.loads((Path(self.history_probe_dir)/"history.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            self.stop_history_probe()
+            if (isinstance(result, dict) and result.get("url") and
+                    result.get("caption") == caption and window_identity(hwnd) == identity
+                    and self.player_hwnd == hwnd and self.player_identity == identity):
+                title = caption.strip()
+                if title.lower().endswith(" - brave"):
+                    title = title[:-len(" - Brave")].strip()
+                if title.lower().endswith(" - youtube"):
+                    title = title[:-len(" - YouTube")].strip()
+                if (history_key(result["url"]) == history_key(self.player_url)
+                        and self.original_title and caption != self.original_title):
+                    # The title may advance before the accessibility document's
+                    # URL. Keep the old title/URL pair and retry promptly.
+                    if self.history_probe_failed_caption != caption:
+                        self.history_probe_failed_caption = caption
+                        print("History URL still refers to the previous video:",
+                              result.get("diagnostics", ""), flush=True)
+                    self.history_probe_next = now + 3.0
+                else:
+                    if history_key(result["url"]) != history_key(self.player_url):
+                        print("History navigation:", result.get("diagnostics", ""), flush=True)
+                    self.observe_history_video(result["url"], title, caption)
+                    self.history_probe_failed_caption = None
+                    self.history_probe_next = now + 20.0
+            else:
+                # Accessibility may temporarily be unavailable as a page loads.
+                changed = caption != self.original_title
+                if self.history_probe_failed_caption != caption:
+                    self.history_probe_failed_caption = caption
+                    print("History URL not available:", result.get("diagnostics", "")
+                          if isinstance(result, dict) and result else
+                          ("helper timed out" if code is None else f"helper exited ({code})"), flush=True)
+                    self.history_probe_next = now + (3.0 if changed else 20.0)
+                else:
+                    if changed and self.history_probe_failed_caption == caption:
+                        # A title change without an exposed URL cannot safely
+                        # be turned into a playable history entry.
+                        self.history_probe_next = now + 15.0
+                    else:
+                        self.history_probe_next = now + 20.0
+            return
+        if now < self.history_probe_next:
+            return
+        try:
+            self.history_probe_dir = tempfile.mkdtemp(prefix="YouTubeMiniPlayer-history-")
+            command = [sys.executable]
+            if not getattr(sys, "frozen", False):
+                command.append(str(Path(__file__).resolve()))
+            command.extend(["--history-probe-worker", str(hwnd), str(identity[0]),
+                            str(identity[1]), str(os.getpid()),
+                            str(Path(self.history_probe_dir)/"history.json")])
+            self.history_probe = subprocess.Popen(command, shell=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.history_probe_deadline = now + 15.0
+        except Exception as exc:
+            self.stop_history_probe()
+            self.history_probe_next = now + 20.0
+            print("History URL probe:", type(exc).__name__, flush=True)
+
     def replay_history(self, url):
         if self.pending or self.capture_pending or self.exiting or self.exit_requested:
             return
@@ -2360,6 +3241,16 @@ class MiniPlayer:
         if self.history and messagebox.askyesno(
                 APP_NAME, "Are you sure that you want to delete recent files list?",
                 parent=self.root, default=messagebox.NO):
+            if self.player_hwnd and self.player_mode == "normal":
+                try:
+                    caption = win32gui.GetWindowText(self.player_hwnd).strip()
+                    self.history_clear_caption = caption if caption != self.original_title else None
+                except Exception:
+                    pass
+            elif self.player_mode == "mini" and self.embed_host and self.embed_token:
+                state = self.embed_host.state(self.embed_token)
+                if state and state.get("start_sent") and state.get("video_url"):
+                    self.observe_history_video(state["video_url"], state.get("video_title"))
             self.set_history(())
 
     def remove_history(self, url):
@@ -2429,13 +3320,18 @@ class MiniPlayer:
             title_key = title.lower().removesuffix(" - brave").strip()
             if self.player_mode == "normal" and self.original_title is None and title_key.endswith(" - youtube"):
                 self.original_title = title
-            if self.player_mode == "normal" and self.original_title == title and title_key.endswith(" - youtube"):
-                clean_title = title.removesuffix(" - Brave").strip()
-                self.update_history_title(clean_title[:-len(" - YouTube")].strip())
-            elif self.player_mode == "mini" and self.embed_host and self.embed_token:
-                state = self.embed_host.state(self.embed_token)
-                if state and history_key(state.get("video_url")) == history_key(self.player_url):
-                    self.update_history_title(state.get("video_title"))
+            if not self.pending and not self.capture_pending:
+                if self.player_mode == "normal":
+                    if self.original_title == title and title_key.endswith(" - youtube"):
+                        clean_title = title.removesuffix(" - Brave").strip()
+                        self.update_history_title(clean_title[:-len(" - YouTube")].strip())
+                    if title_key.endswith(" - youtube"):
+                        self.poll_normal_history(hwnd, title)
+                elif self.player_mode == "mini" and self.embed_host and self.embed_token:
+                    self.stop_history_probe()
+                    state = self.embed_host.state(self.embed_token)
+                    if state and state.get("video_url") and state.get("start_sent") and not state.get("error"):
+                        self.observe_history_video(state["video_url"], state.get("video_title"))
             # Do not use a common ID already shared by a regular Brave window,
             # or a generic loading title, as a recovery identity.
             if not app_id or "youtube" not in app_id.lower():
@@ -2470,6 +3366,8 @@ class MiniPlayer:
                 }
         was_visible=self.last_player_visible
         had_player=bool(self.player_hwnd)
+        self.navigation_strip.destroy()
+        self.reset_history_probe()
         self.player_hwnd = None
         self.player_identity = None
         self.player_snapshot = None
@@ -2717,6 +3615,15 @@ class MiniPlayer:
         self.drag_overlay_target=(hwnd,self.player_identity)
         print("Player drop target ready.",flush=True)
 
+    def poll_navigation_strip(self):
+        if self.exiting:
+            return
+        try:
+            self.navigation_strip.sync()
+        finally:
+            if not self.exiting:
+                self.root.after(70, self.poll_navigation_strip)
+
     def poll_link_drag(self):
         if self.exiting:
             return
@@ -2759,7 +3666,9 @@ class MiniPlayer:
                 # swallow a subsequent ordinary click on the player.
                 self.set_drag_target_active(False)
                 self.drag_origin=None
-                if not point_window(hwnd,point):
+                over_nav = (self.navigation_strip.hwnd and
+                            win32gui.WindowFromPoint(point)==self.navigation_strip.hwnd)
+                if not point_window(hwnd,point) and not over_nav:
                     self.drag_origin=point
                     # Arm immediately at the outside press, regardless of
                     # whichever window Chromium's drag image covers later.
@@ -2797,6 +3706,8 @@ class MiniPlayer:
         if not self.brave:
             messagebox.showerror(APP_NAME, "Brave could not be found. Install Brave and try again.", parent=self.root)
             return False
+        self.navigation_strip.hide()
+        self.reset_history_probe()
         self.stop_autoplay_helper()
         self.valid_player()
         self.try_recover_player()
@@ -3253,6 +4164,7 @@ class MiniPlayer:
         if self.capture_pending:
             return
         hwnd,identity=self.player_hwnd,self.player_identity
+        self.stop_history_probe()
         self.capture_pending=True
         self.manual_timestamp_target=None
         self.root.withdraw()
@@ -3329,6 +4241,9 @@ class MiniPlayer:
                         url = self.player_url
                 except Exception:
                     pass
+            if url:
+                caption = win32gui.GetWindowText(hwnd).strip()
+                self.observe_history_video(url, caption=caption)
             print("Current player:", "URL detected" if url else "URL unavailable",
                   "position:",capture.get("seconds"),"playing:",capture.get("playing"),
                   capture.get("time_source",""),capture.get("error",""),
@@ -3554,8 +4469,10 @@ class MiniPlayer:
         self.reset_link_drag()
         self.remove_transition_cover()
         self.manual_timestamp_target = None
+        self.navigation_strip.destroy()
         self.stop_capture_helper()
         self.stop_autoplay_helper()
+        self.reset_history_probe()
         self.valid_player()
         self.try_recover_player()
         hwnd=self.player_hwnd
@@ -3775,8 +4692,10 @@ class MiniPlayer:
             # via exit(). Do not terminate any shared Brave process.
             if not self.exiting:
                 self.exiting = True
+                self.navigation_strip.destroy()
                 self.stop_capture_helper()
                 self.stop_autoplay_helper()
+                self.reset_history_probe()
                 self.remove_transition_cover()
                 for hwnd, identity in list(self.managed_windows.items()):
                     try:
@@ -3806,6 +4725,9 @@ class MiniPlayer:
 
 if __name__ == "__main__":
     enable_dpi_awareness()
+    if len(sys.argv)==7 and sys.argv[1]=="--history-probe-worker":
+        history_probe_worker_main(sys.argv[2:])
+        raise SystemExit(0)
     if len(sys.argv)==9 and sys.argv[1]=="--capture-worker":
         capture_worker_main(sys.argv[2:])
         raise SystemExit(0)
