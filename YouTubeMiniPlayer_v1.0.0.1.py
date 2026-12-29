@@ -85,15 +85,25 @@ def settings_path():
     return base/"YouTubeMiniPlayer"/"settings.xml"
 
 
-def load_layout_preference(path=None):
+def load_boolean_preference(name, default, path=None):
     try:
         root=ET.parse(path or settings_path()).getroot()
-        return (root.findtext("MiniFullScreenMode","false") or "").strip().lower()=="true"
+        value=(root.findtext(name,"true" if default else "false") or "").strip().lower()
+        return value=="true"
     except (OSError,ET.ParseError,ValueError):
-        return False
+        return default
 
 
-def save_layout_preference(enabled,path=None):
+def load_layout_preference(path=None):
+    return load_boolean_preference("MiniFullScreenMode", False, path)
+
+
+def load_player_visibility(path=None):
+    # Existing installations retain the original visible startup default.
+    return load_boolean_preference("ShowPlayerOnStartup", True, path)
+
+
+def save_boolean_preference(name, enabled, path=None):
     path=Path(path or settings_path())
     try:
         path.parent.mkdir(parents=True,exist_ok=True)
@@ -103,17 +113,28 @@ def save_layout_preference(enabled,path=None):
                 root=ET.Element("YouTubeMiniPlayerSettings")
         except (OSError,ET.ParseError,ValueError):
             root=ET.Element("YouTubeMiniPlayerSettings")
-        node=root.find("MiniFullScreenMode")
+        node=root.find(name)
         if node is None:
-            node=ET.SubElement(root,"MiniFullScreenMode")
-        node.text="true" if enabled else "false"
+            node=ET.SubElement(root,name)
+        value="true" if enabled else "false"
+        if node.text==value:
+            return
+        node.text=value
         tree=ET.ElementTree(root)
         temp=path.with_suffix(".tmp")
         ET.indent(tree,space="  ")
         tree.write(temp,encoding="utf-8",xml_declaration=True)
         os.replace(temp,path)
     except OSError as exc:
-        print("Could not save layout preference:",type(exc).__name__,flush=True)
+        print("Could not save preference:",name,type(exc).__name__,flush=True)
+
+
+def save_layout_preference(enabled,path=None):
+    save_boolean_preference("MiniFullScreenMode", enabled, path)
+
+
+def save_player_visibility(shown,path=None):
+    save_boolean_preference("ShowPlayerOnStartup", shown, path)
 
 
 def acquire_single_instance():
@@ -3426,12 +3447,13 @@ class PlayerNavigationStrip:
 
 class MiniPlayer:
     def __init__(self):
+        show_on_startup = load_player_visibility()
         self.root = TkinterDnD.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)  # Only the drop target; the player remains normal.
-        self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw)
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_launcher)
         self.actions = queue.Queue()
         self.navigation_strip = PlayerNavigationStrip(self)
         self.history = load_video_history()
@@ -3531,16 +3553,17 @@ class MiniPlayer:
             target.dnd_bind("<<Drop>>", self.on_drop)
         self.root.bind("<Control-v>", self.on_paste)
         self.root.bind("<Control-V>", self.on_paste)
-        self.root.bind("<Escape>", lambda event: self.root.withdraw())
+        self.root.bind("<Escape>", self.hide_launcher)
         self.root.bind("<Configure>", self.on_launcher_configure, add="+")
 
         self.root.update_idletasks()
         self.refresh_drop_appearance(force=True)
         self.root.update_idletasks()
-        self.root.deiconify()
-        self.root.update_idletasks()
-        self.place_launcher()
-        self.root.after_idle(self.finish_launcher_map)
+        if show_on_startup:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self.place_launcher()
+            self.root.after_idle(self.finish_launcher_map)
 
         # Only the invisible default action is bold in a native Windows
         # menu. The visible item is a regular, independently checkable item.
@@ -4107,6 +4130,15 @@ class MiniPlayer:
         self.status.set("")
         print("Restored Brave mini player window reattached.", flush=True)
         return True
+
+    def hide_launcher(self, event=None):
+        # The empty window's X/Escape are explicit hide requests, unlike
+        # internal withdrawals when attaching or replacing a video.
+        self.root.withdraw()
+        save_player_visibility(False)
+        if getattr(self,"icon",None) is not None:
+            self.refresh_tray_visibility()
+        return "break"
 
     def show_launcher(self):
         was_hidden=self.root.state()=="withdrawn"
@@ -5122,7 +5154,7 @@ class MiniPlayer:
         # valid_player() may discover a just-closed player and show the
         # launcher itself. Remember the original state so this click cannot
         # accidentally hide the launcher it was meant to show.
-        launcher_was_hidden=self.root.state()=="withdrawn"
+        launcher_was_hidden=self.root.state() in ("withdrawn","iconic")
         self.placement_serial+=1
         self.switch_bounds=None
         self.reset_link_drag()
@@ -5144,11 +5176,14 @@ class MiniPlayer:
                     win32gui.ShowWindow(candidate,win32con.SW_HIDE if visible else win32con.SW_SHOWNOACTIVATE)
             self.remember_player()
         elif launcher_was_hidden:
-            if self.root.state()=="withdrawn":
+            if self.root.state() in ("withdrawn","iconic"):
                 self.show_launcher()
         else:
             self.root.withdraw()
         self.refresh_tray_visibility()
+        # Persist explicit tray actions only. Transition covers, player
+        # replacement and shutdown can temporarily hide windows.
+        save_player_visibility(self.tray_player_shown)
 
     def close_video(self, show_launcher_after=True):
         self.placement_serial+=1
