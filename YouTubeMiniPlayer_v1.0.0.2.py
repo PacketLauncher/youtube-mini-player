@@ -3080,8 +3080,8 @@ def navigation_strip_rect(minimize, dpi, window_rect, pitch=None):
     return (right-2*width, y1+inset, right, y2)
 
 
-def native_menu_active(hwnd):
-    """Avoid synthetic menu initialization during the browser's menu loop."""
+def native_menu_active(hwnd, include_move_size=False):
+    """Avoid cross-process caption/menu queries during native modal loops."""
     class GUITHREADINFO(ctypes.Structure):
         _fields_ = [
             ("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
@@ -3103,7 +3103,7 @@ def native_menu_active(hwnd):
         if not get_info(thread_id, ctypes.byref(info)):
             return True
         # GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE.
-        return bool(info.hwndMenuOwner or info.flags & 0x1C)
+        return bool(info.hwndMenuOwner or info.flags & (0x1E if include_move_size else 0x1C))
     except Exception:
         # If the menu state cannot be verified, avoid disturbing the menu.
         return True
@@ -3268,6 +3268,10 @@ class PlayerNavigationStrip:
         self.dark = None
         self.dpi = 96
         self.geometry_key = None
+        self.geometry_anchor = None
+        self.geometry_settle_until = 0.0
+        self.location_hook = None
+        self.location_callback = None
         self.retry_at = 0.0
         self.last_warning = False
         self.labels = [ctypes.create_unicode_buffer("Back (Alt+Left)"),
@@ -3305,6 +3309,102 @@ class PlayerNavigationStrip:
         except Exception:
             pass
         self.create_tooltip()
+        self.install_location_hook()
+
+    def install_location_hook(self):
+        # Out-of-context WinEvents are delivered to this thread's message
+        # loop; no DLL injection, subclassing or modifying Brave is needed.
+        try:
+            user32 = ctypes.windll.user32
+            callback_type = ctypes.WINFUNCTYPE(
+                None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
+                wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+            hook = user32.SetWinEventHook
+            hook.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE,
+                             callback_type, wintypes.DWORD, wintypes.DWORD,
+                             wintypes.DWORD)
+            hook.restype = wintypes.HANDLE
+            thread, pid = win32process.GetWindowThreadProcessId(self.owner)
+            self.location_callback = callback_type(self.on_owner_location)
+            self.location_hook = hook(0x800B, 0x800B, None, self.location_callback,
+                                      pid, thread, 0x0002)  # LOCATIONCHANGE, SKIPOWNPROCESS
+        except Exception:
+            self.location_hook = None
+            self.location_callback = None
+
+    def remove_location_hook(self):
+        if self.location_hook:
+            try:
+                unhook = ctypes.windll.user32.UnhookWinEvent
+                unhook.argtypes = (wintypes.HANDLE,)
+                unhook.restype = wintypes.BOOL
+                unhook(self.location_hook)
+            except Exception:
+                pass
+        self.location_hook = None
+        self.location_callback = None
+
+    def on_owner_location(self, hook, event, hwnd, object_id, child_id, thread, event_time):
+        if (hook != self.location_hook or hwnd != self.owner or object_id != 0
+                or child_id != 0 or not self.hwnd or not self.geometry_anchor):
+            return
+        app = self.app
+        if ((app.player_hwnd, app.player_identity) != (self.owner, self.identity)
+                or app.capture_pending or app.exiting or app.exit_requested
+                or (app.pending and app.pending.get("navigation_target") is None)):
+            return
+        try:
+            if (not win32gui.IsWindow(self.hwnd) or not win32gui.IsWindowVisible(hwnd)
+                    or win32gui.IsIconic(hwnd)):
+                self.hide()
+                return
+            if not win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_CAPTION:
+                self.hide()
+                return
+            key = self.owner_geometry(hwnd)
+            # Never perform slow cross-process caption hit tests here.
+            if key[1:] != self.geometry_anchor[0][1:]:
+                self.hide()
+            else:
+                self.follow_owner_geometry(key, time.monotonic())
+        except Exception:
+            # The normal polling path handles recreation and recovery.
+            pass
+
+    @staticmethod
+    def owner_geometry(hwnd):
+        return (physical_window_rect(hwnd),
+                ctypes.windll.user32.GetDpiForWindow(hwnd) or 96,
+                is_window_maximized(hwnd))
+
+    def follow_owner_geometry(self, key, now):
+        """Track the measured caption anchor without asking Brave to hit-test."""
+        if not self.geometry_anchor:
+            return False
+        anchor_key, minimize, pitch = self.geometry_anchor
+        if key[1:] != anchor_key[1:]:
+            return False
+        owner_rect, dpi, maximized = key
+        if owner_rect != self.owner_rect:
+            # Caption controls stay fixed relative to the top/right edges
+            # while the normal window is dragged or resized.
+            dx = owner_rect[2] - anchor_key[0][2]
+            dy = owner_rect[1] - anchor_key[0][1]
+            translated = (minimize[0]+dx, minimize[1]+dy,
+                          minimize[2]+dx, minimize[3]+dy)
+            new_rect = navigation_strip_rect(translated, dpi, owner_rect, pitch)
+            self.owner_rect = owner_rect
+            self.minimize_rect = translated
+            self.geometry_settle_until = now + 0.15
+            if not new_rect:
+                self.rect = None
+                self.hide()
+            elif new_rect != self.rect or not win32gui.IsWindowVisible(self.hwnd):
+                self.rect = new_rect
+                place_physical_window(self.hwnd, new_rect, 0,
+                    win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW)
+            return True
+        return now < self.geometry_settle_until
 
     def create_tooltip(self):
         try:
@@ -3357,6 +3457,7 @@ class PlayerNavigationStrip:
                     self.tooltip_tools[i] = False
 
     def destroy(self, reset_history=True):
+        self.remove_location_hook()
         self.hide()
         for target in (self.tooltip, self.hwnd):
             if target:
@@ -3368,6 +3469,8 @@ class PlayerNavigationStrip:
         self.tooltip = self.hwnd = None
         self.owner = self.identity = None
         self.rect = self.owner_rect = self.geometry_key = None
+        self.geometry_anchor = None
+        self.geometry_settle_until = 0.0
         self.minimize_rect = None
         self.caption_background = None
         self.caption_sample_next = 0.0
@@ -3409,7 +3512,7 @@ class PlayerNavigationStrip:
         self.navigation_history.observe(history_key(self.app.player_url), now,
                                         (self.owner, self.identity), self.app.player_url)
         if now >= self.native_state_next:
-            if native_menu_active(self.owner):
+            if native_menu_active(self.owner, include_move_size=True):
                 # Preserve the last known arrow states and let Brave finish
                 # tracking its menu before sending another WM_INITMENUPOPUP.
                 self.native_state_next = now + 0.25
@@ -3446,23 +3549,26 @@ class PlayerNavigationStrip:
                     self.destroy()
                     return
                 self.create(hwnd, identity)
-            # Keep the previous arrow states visible until an arrow-driven
-            # replacement is committed. navigate() rejects clicks while pending.
-            if not navigation_replacement:
-                self.refresh_navigation_state(now)
             dark = bool(app.drop_dark)
             if self.dark != dark:
                 self.dark = dark
                 self.caption_background = None
                 self.caption_sample_next = 0.0
                 win32gui.InvalidateRect(self.hwnd, None, True)
-            owner_rect = physical_window_rect(hwnd)
             if not win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_CAPTION:
                 self.hide()
-                self.geometry_key = None
+                self.geometry_key = self.geometry_anchor = None
                 return
-            dpi = ctypes.windll.user32.GetDpiForWindow(hwnd) or 96
-            geometry_key = (owner_rect, dpi, is_window_maximized(hwnd))
+            geometry_key = self.owner_geometry(hwnd)
+            owner_rect, dpi, maximized = geometry_key
+            # Fast fallback for missed WinEvents. Defer native caption/menu
+            # queries until the owner has stopped moving for a short interval.
+            if self.follow_owner_geometry(geometry_key, now):
+                return
+            if (self.geometry_anchor and geometry_key[1:] == self.geometry_anchor[0][1:]
+                    and geometry_key != self.geometry_key
+                    and native_menu_active(hwnd, include_move_size=True)):
+                return
             if geometry_key != self.geometry_key or not self.rect:
                 native = navigation_button_rect(hwnd)
                 if not native:
@@ -3481,6 +3587,8 @@ class PlayerNavigationStrip:
                 self.minimize_rect = minimize
                 self.caption_sample_next = 0.0
                 self.owner_rect, self.geometry_key = owner_rect, geometry_key
+                self.geometry_anchor = (geometry_key, minimize, pitch)
+                self.geometry_settle_until = 0.0
                 x, y, r, b = self.rect
                 self.update_tooltip(r-x, b-y)
                 place_physical_window(self.hwnd, self.rect, 0,
@@ -3488,6 +3596,9 @@ class PlayerNavigationStrip:
                 win32gui.InvalidateRect(self.hwnd, None, True)
             elif not win32gui.IsWindowVisible(self.hwnd):
                 win32gui.ShowWindow(self.hwnd, win32con.SW_SHOWNOACTIVATE)
+            # Keep previous arrow states during an arrow-driven replacement.
+            if not navigation_replacement:
+                self.refresh_navigation_state(now)
             self.sample_caption_background(now)
         except Exception as exc:
             self.destroy(reset_history=False)
@@ -4590,7 +4701,8 @@ class MiniPlayer:
             self.navigation_strip.sync()
         finally:
             if not self.exiting:
-                self.root.after(70, self.poll_navigation_strip)
+                delay = 15 if self.navigation_strip.hwnd and self.player_hwnd else 70
+                self.root.after(delay, self.poll_navigation_strip)
 
     def poll_link_drag(self):
         if self.exiting:
