@@ -2930,6 +2930,75 @@ class HistoryTrayIcon(pystray.Icon):
         return 0
 
 
+def refine_minimize_rect(hwnd, estimate, window_rect, dpi, pitch):
+    """Use Chromium's real caption-button hit area instead of DWM estimates."""
+    x1, y1, x2, y2 = estimate
+    left, top, right, bottom = window_rect
+    user32 = ctypes.windll.user32
+    send = user32.SendMessageTimeoutW
+    send.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                     wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                     ctypes.POINTER(ctypes.c_size_t))
+    send.restype = wintypes.LPARAM
+    y = (y1+y2)//2
+    deadline = time.monotonic() + 0.045
+
+    def is_minimize(x):
+        if time.monotonic() >= deadline or not (-32768 <= x <= 32767 and -32768 <= y <= 32767):
+            raise TimeoutError
+        result = ctypes.c_size_t()
+        packed = (x & 0xffff) | ((y & 0xffff) << 16)
+        if not send(hwnd, 0x0084, 0, packed, 2, 12, ctypes.byref(result)):  # WM_NCHITTEST
+            raise TimeoutError
+        return result.value == 8  # HTMINBUTTON
+
+    try:
+        center = next((x for x in ((x1+x2)//2, right-round(2.5*pitch),
+                                  (x1+x2)//2+pitch//4, (x1+x2)//2-pitch//4)
+                       if left <= x < right and is_minimize(x)), None)
+        if center is not None:
+            # Find both boundaries of the contiguous Minimize hit region.
+            lo, hi = max(left, center-2*pitch), center
+            while lo < hi:
+                mid = (lo+hi)//2
+                if is_minimize(mid):
+                    hi = mid
+                else:
+                    lo = mid+1
+            actual_left = lo
+            lo, hi = center, min(right-1, center+2*pitch)
+            while lo < hi:
+                mid = (lo+hi+1)//2
+                if is_minimize(mid):
+                    lo = mid
+                else:
+                    hi = mid-1
+            actual_right = lo+1
+            width = actual_right-actual_left
+            if 0.65*pitch <= width <= 1.35*pitch:
+                return (actual_left, y1, actual_right, y2), width
+    except Exception:
+        pass
+    # Some Chromium builds expose caption controls as client-area buttons.
+    # Their standard caption buttons occupy three ~46-DIP slots ending at
+    # the visible frame edge (not GetWindowRect's invisible resize border).
+    try:
+        visible = wintypes.RECT()
+        dwm = ctypes.windll.dwmapi.DwmGetWindowAttribute
+        dwm.argtypes = (wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD)
+        dwm.restype = ctypes.c_long
+        nominal = round(46*dpi/96)
+        if (0.85*nominal <= pitch <= 1.15*nominal and
+                dwm(hwnd, 9, ctypes.byref(visible), ctypes.sizeof(visible)) == 0):
+            edge = visible.right - 3*nominal
+            # Only correct a small discrepancy in the reported title bar.
+            if left <= edge < right and 0 < edge-x1 <= round(16*dpi/96):
+                return (edge, y1, edge+nominal, y2), nominal
+    except Exception:
+        pass
+    return estimate, pitch
+
+
 def navigation_button_rect(hwnd):
     """Find the native caption-button strip in physical screen coordinates."""
     user32 = ctypes.windll.user32
@@ -2971,6 +3040,7 @@ def navigation_button_rect(hwnd):
                                           r.left - r.right) / 2)
                     if 0.75*pitch <= native_pitch <= 1.25*pitch:
                         pitch = native_pitch
+                rect, pitch = refine_minimize_rect(hwnd, rect, (left, top, right, bottom), dpi, pitch)
                 return rect, dpi, pitch
     except Exception:
         pass
@@ -2986,6 +3056,7 @@ def navigation_button_rect(hwnd):
             width = round((r.right-r.left)/3)
             rect = (x1, y1, x1+width, top+r.bottom)
             if valid(rect):
+                rect, width = refine_minimize_rect(hwnd, rect, (left, top, right, bottom), dpi, width)
                 return rect, dpi, width
     except Exception:
         pass
@@ -2995,15 +3066,15 @@ def navigation_button_rect(hwnd):
 def navigation_strip_rect(minimize, dpi, window_rect, pitch=None):
     x1, y1, x2, y2 = minimize
     width = pitch if pitch else x2-x1
-    # Align to the native button grid without overlapping Minimize's hit area.
-    right = min(x1, (x1+x2-width)//2)
+    # The strip must finish exactly at Minimize's left edge. Do not leave
+    # any of the browser's underlying title text exposed between buttons.
+    right = x1
     # Keep the original icon and a reasonable amount of the caption visible.
     if right-2*width < window_rect[0] + round(80*dpi/96):
         return None
-    # The caption-button bounds include the top DWM frame line. Leave that
-    # line (and its antialiased edge) to the real browser window, whether the
-    # frame is focused or inactive.
-    inset = max(1, round(2*dpi/96))
+    # Keep only the real one-DIP outer frame line exposed, matching the
+    # native caption button's hover background at high DPI.
+    inset = max(1, round(dpi/96))
     if y2-y1 <= inset:
         return None
     return (right-2*width, y1+inset, right, y2)
@@ -3078,46 +3149,82 @@ def native_navigation_state(hwnd):
 
 
 class PlayerNavigationHistory:
-    """In-memory per-window fallback when native command states are unavailable."""
+    """Session navigation, including videos opened in replacement windows."""
     def __init__(self):
         self.pages = []
+        self.urls = []
+        self.windows = []
         self.index = -1
         self.observed = None
         self.expected = None
         self.confirmed_index = -1
         self.deadline = 0.0
 
-    def observe(self, key, now):
+    def append(self, key, window, url):
+        index = self.confirmed_index + 1
+        self.pages[index:] = [key]
+        self.urls[index:] = [url or "https://www.youtube.com/watch?v="+key]
+        self.windows[index:] = [window]
+        self.index = self.confirmed_index = index
+
+    def observe(self, key, now, window=None, url=None):
         if self.expected is not None and now >= self.deadline:
-            # An ignored or failed command must not leave an optimistic cursor.
             self.index = self.confirmed_index
             self.expected = None
         if not key or key == self.observed:
             return
         self.observed = key
-        if self.expected is not None and self.pages[self.expected] == key:
+        if (self.expected is not None and self.pages[self.expected] == key
+                and self.windows[self.expected] == window):
             self.index = self.expected
         else:
-            # If navigation came from the keyboard or the browser's own menu,
-            # recognize an adjacent existing entry when possible.
+            # Only treat an adjacent page as browser Back/Forward if that
+            # entry was visited in this same native browser window.
             self.index = self.confirmed_index
-            if self.index > 0 and self.pages[self.index-1] == key:
+            if (self.index > 0 and self.pages[self.index-1] == key
+                    and self.windows[self.index-1] == window):
                 self.index -= 1
-            elif self.index+1 < len(self.pages) and self.pages[self.index+1] == key:
+            elif (self.index+1 < len(self.pages) and self.pages[self.index+1] == key
+                  and self.windows[self.index+1] == window):
                 self.index += 1
             else:
-                self.pages = self.pages[:self.index+1] + [key]
-                self.index = len(self.pages)-1
+                self.append(key, window, url)
         self.confirmed_index = self.index
+        self.expected = None
+        if url and self.index >= 0:
+            self.urls[self.index] = url
+
+    def attach(self, key, window, url, target=None):
+        """Commit a successful replacement; never advance on a failed launch."""
+        if not key:
+            return
+        if (target is not None and 0 <= target < len(self.pages)
+                and self.pages[target] == key):
+            self.index = self.confirmed_index = target
+        elif self.confirmed_index >= 0 and self.pages[self.confirmed_index] == key:
+            # Reloading the same video or changing its layout is not a new
+            # navigation entry.
+            self.index = self.confirmed_index
+        else:
+            self.append(key, window, url)
+        self.windows[self.index] = window
+        self.urls[self.index] = url
+        self.observed = key
         self.expected = None
 
     def availability(self):
         return self.index > 0, 0 <= self.index < len(self.pages)-1
 
-    def requested(self, direction, now):
+    def destination(self, direction):
         target = self.index + (-1 if direction == 0 else 1)
         if 0 <= target < len(self.pages):
-            self.index = self.expected = target
+            return target, self.urls[target], self.windows[target]
+        return None
+
+    def requested(self, direction, now):
+        destination = self.destination(direction)
+        if destination:
+            self.index = self.expected = destination[0]
             self.deadline = now + 30.0
 
 
@@ -3150,6 +3257,8 @@ class PlayerNavigationStrip:
         self.minimize_rect = None
         self.caption_background = None
         self.caption_sample_next = 0.0
+        self.caption_hover_until = 0.0
+        self.tooltip_tools = [False, False]
         self.hover = -1
         self.pressed = -1
         self.enabled = (False, False)
@@ -3174,7 +3283,7 @@ class PlayerNavigationStrip:
         self.atom = None
 
     def create(self, owner, identity):
-        self.destroy()
+        self.destroy(reset_history=False)
         if self.atom is None:
             self.atom = win32gui.RegisterClass(self.window_class)
         self.owner, self.identity = owner, identity
@@ -3207,10 +3316,9 @@ class PlayerNavigationStrip:
                 win32con.WS_EX_TOOLWINDOW | self.WS_EX_NOACTIVATE,
                 "tooltips_class32", "", win32con.WS_POPUP | 0x01 | 0x02,
                 0, 0, 0, 0, self.hwnd, 0, self.instance, None)
-            # TTF_SUBCLASS relays only the messages from our two controls.
-            for i in range(2):
-                ti = self.tool_info(i, 1, 1)
-                win32gui.SendMessage(self.tooltip, 0x0432, 0, ctypes.addressof(ti))  # TTM_ADDTOOLW
+            # Register tooltip regions only for enabled arrows, after the
+            # strip has been positioned. Disabled arrows have no tool at all.
+            self.tooltip_tools = [False, False]
             win32gui.SendMessage(self.tooltip, 0x0403, 3, 600)  # initial delay
             win32gui.SendMessage(self.tooltip, 0x0401, 1, 0)  # TTM_ACTIVATE
         except Exception:
@@ -3233,11 +3341,22 @@ class PlayerNavigationStrip:
 
     def update_tooltip(self, width, height):
         if self.tooltip:
+            if any(registered and not enabled for registered, enabled
+                   in zip(self.tooltip_tools, self.enabled)):
+                win32gui.SendMessage(self.tooltip, 0x041C, 0, 0)  # TTM_POP
             for i in range(2):
                 ti = self.tool_info(i, width, height)
-                win32gui.SendMessage(self.tooltip, 0x0434, 0, ctypes.addressof(ti))  # TTM_NEWTOOLRECTW
+                if self.enabled[i]:
+                    if self.tooltip_tools[i]:
+                        win32gui.SendMessage(self.tooltip, 0x0434, 0, ctypes.addressof(ti))  # TTM_NEWTOOLRECTW
+                    else:
+                        self.tooltip_tools[i] = bool(win32gui.SendMessage(
+                            self.tooltip, 0x0432, 0, ctypes.addressof(ti)))  # TTM_ADDTOOLW
+                elif self.tooltip_tools[i]:
+                    win32gui.SendMessage(self.tooltip, 0x0433, 0, ctypes.addressof(ti))  # TTM_DELTOOLW
+                    self.tooltip_tools[i] = False
 
-    def destroy(self):
+    def destroy(self, reset_history=True):
         self.hide()
         for target in (self.tooltip, self.hwnd):
             if target:
@@ -3252,8 +3371,11 @@ class PlayerNavigationStrip:
         self.minimize_rect = None
         self.caption_background = None
         self.caption_sample_next = 0.0
+        self.caption_hover_until = 0.0
+        self.tooltip_tools = [False, False]
         self.enabled = (False, False)
-        self.navigation_history = PlayerNavigationHistory()
+        if reset_history:
+            self.navigation_history = PlayerNavigationHistory()
         self.native_state = None
         self.native_state_next = 0.0
 
@@ -3278,14 +3400,14 @@ class PlayerNavigationStrip:
         if self.pressed >= 0 and not enabled[self.pressed]:
             self.pressed = -1
         if self.hwnd:
+            if self.rect:
+                x, y, r, b = self.rect
+                self.update_tooltip(r-x, b-y)
             win32gui.InvalidateRect(self.hwnd, None, False)
 
     def refresh_navigation_state(self, now):
-        # Only normal-mode video navigation represents actual watch-page
-        # navigation. Embedded in-place video replacements are not browser
-        # Back/Forward entries and must not enable the fallback.
-        if self.app.player_mode == "normal":
-            self.navigation_history.observe(history_key(self.app.player_url), now)
+        self.navigation_history.observe(history_key(self.app.player_url), now,
+                                        (self.owner, self.identity), self.app.player_url)
         if now >= self.native_state_next:
             if native_menu_active(self.owner):
                 # Preserve the last known arrow states and let Brave finish
@@ -3294,20 +3416,25 @@ class PlayerNavigationStrip:
             else:
                 self.native_state = native_navigation_state(self.owner)
                 self.native_state_next = now + (1.0 if self.native_state is not None else 5.0)
-        fallback = (self.navigation_history.availability()
-                    if self.app.player_mode == "normal" else (False, False))
-        self.set_enabled(self.native_state if self.native_state is not None else fallback)
+        fallback = self.navigation_history.availability()
+        # Brave's native command flags may stay disabled even after a
+        # YouTube watch-page navigation. Verified per-window video changes
+        # are independent evidence that a Back/Forward destination exists.
+        native = self.native_state or (False, False)
+        self.set_enabled(tuple(a or b for a, b in zip(native, fallback)))
 
     def sync(self):
         app = self.app
         hwnd, identity = app.player_hwnd, app.player_identity
-        if (not hwnd or app.pending or app.capture_pending or app.exiting or
-                app.exit_requested or
+        navigation_replacement = bool(app.pending and
+                                      app.pending.get("navigation_target") is not None)
+        if (not hwnd or (app.pending and not navigation_replacement)
+                or app.capture_pending or app.exiting or app.exit_requested or
                 not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd)
                 or win32gui.IsIconic(hwnd)):
             self.hide()
             if hwnd != self.owner:
-                self.destroy()
+                self.destroy(reset_history=not hwnd and not app.pending)
             return
         now = time.monotonic()
         if now < self.retry_at:
@@ -3319,7 +3446,16 @@ class PlayerNavigationStrip:
                     self.destroy()
                     return
                 self.create(hwnd, identity)
-            self.refresh_navigation_state(now)
+            # Keep the previous arrow states visible until an arrow-driven
+            # replacement is committed. navigate() rejects clicks while pending.
+            if not navigation_replacement:
+                self.refresh_navigation_state(now)
+            dark = bool(app.drop_dark)
+            if self.dark != dark:
+                self.dark = dark
+                self.caption_background = None
+                self.caption_sample_next = 0.0
+                win32gui.InvalidateRect(self.hwnd, None, True)
             owner_rect = physical_window_rect(hwnd)
             if not win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_CAPTION:
                 self.hide()
@@ -3352,15 +3488,9 @@ class PlayerNavigationStrip:
                 win32gui.InvalidateRect(self.hwnd, None, True)
             elif not win32gui.IsWindowVisible(self.hwnd):
                 win32gui.ShowWindow(self.hwnd, win32con.SW_SHOWNOACTIVATE)
-            dark = bool(app.drop_dark)
-            if self.dark != dark:
-                self.dark = dark
-                self.caption_background = None
-                self.caption_sample_next = 0.0
-                win32gui.InvalidateRect(self.hwnd, None, True)
             self.sample_caption_background(now)
         except Exception as exc:
-            self.destroy()
+            self.destroy(reset_history=False)
             self.retry_at = now + 2.0
             if not self.last_warning:
                 self.last_warning = True
@@ -3368,15 +3498,22 @@ class PlayerNavigationStrip:
 
     def sample_caption_background(self, now):
         """Match the browser's own caption color, including its inactive state."""
-        if not self.minimize_rect or now < self.caption_sample_next:
+        if not self.minimize_rect:
             return
-        self.caption_sample_next = now + 0.5
         x1, y1, x2, y2 = self.minimize_rect
         try:
             mx, my = win32gui.GetCursorPos()
-            # Don't mistake Minimize's hover fill for the normal caption.
-            if x1 <= mx < x2 and y1 <= my < y2:
+            # Brave's native hover fill can persist briefly when the cursor
+            # crosses into our owned strip. Never sample it as the normal
+            # background, even if the pointer is over a disabled arrow.
+            left = self.rect[0] if self.rect else x1
+            right = self.owner_rect[2] if self.owner_rect else x2
+            if left <= mx < right and y1 <= my < y2:
+                self.caption_hover_until = now + 0.5
                 return
+            if now < max(self.caption_sample_next, self.caption_hover_until):
+                return
+            self.caption_sample_next = now + 0.5
             # Sample plain pixels to the sides of the native button glyph.
             # Only read pixels currently visible on the verified mini-player;
             # never use an overlapping application's color.
@@ -3463,14 +3600,23 @@ class PlayerNavigationStrip:
                 self.app.capture_pending or self.app.player_hwnd != hwnd or
                 window_identity(hwnd) != self.identity):
             return
-        # APPCOMMAND_BROWSER_BACKWARD / FORWARD: scoped to this app HWND.
-        # No synthetic keyboard input, global shortcut, clipboard or history.
+        destination = self.navigation_history.destination(index)
+        if destination and (self.app.player_mode == "mini" or
+                            destination[2] != (hwnd, self.identity)):
+            # The target was in a window that no longer exists (or was
+            # embedded without browser history). Reopen the remembered URL,
+            # retaining the session cursor rather than appending a new entry.
+            self.app.actions.put(("navigation_play", (index, hwnd, self.identity)))
+            return
+        # Keep actual browser navigation for entries in the same window.
         win32gui.PostMessage(hwnd, self.WM_APPCOMMAND, hwnd, (index+1)<<16)
         now = time.monotonic()
         if self.app.player_mode == "normal":
             self.navigation_history.requested(index, now)
-        if self.native_state is None:
-            self.set_enabled(self.navigation_history.availability())
+        if self.app.player_mode == "normal":
+            native = self.native_state or (False, False)
+            fallback = self.navigation_history.availability()
+            self.set_enabled(tuple(a or b for a, b in zip(native, fallback)))
         self.native_state_next = 0.0
         # Promptly ask the existing passive history reader to confirm the
         # navigation, without waiting for its ordinary periodic interval.
@@ -3862,7 +4008,18 @@ class MiniPlayer:
         key = history_key(url)
         if not key:
             return
-        if key != history_key(self.player_url):
+        previous_key = history_key(self.player_url)
+        if key != previous_key:
+            # Also observe verified navigation while the player is hidden.
+            # The title-bar poll only runs its state refresh when visible.
+            strip = self.navigation_strip
+            if self.player_hwnd and self.player_identity:
+                now = time.monotonic()
+                window = (self.player_hwnd, self.player_identity)
+                if not strip.navigation_history.observed:
+                    strip.navigation_history.observe(previous_key, now, window, self.player_url)
+                strip.navigation_history.observe(key, now, window, url)
+                strip.native_state_next = 0.0
             # Normal playback may have advanced while the list was being cleared.
             suppress = (caption is not None and self.history_clear_caption == caption)
             self.history_clear_caption = None
@@ -3993,6 +4150,23 @@ class MiniPlayer:
             if not win32gui.IsWindowVisible(self.player_hwnd) or win32gui.IsIconic(self.player_hwnd):
                 self.reveal_player(self.player_hwnd, self.player_identity)
         self.play(url, replace_in_place=True)
+
+    def replay_navigation(self, direction, hwnd, identity):
+        if (self.pending or self.capture_pending or self.exiting or self.exit_requested
+                or (self.player_hwnd, self.player_identity) != (hwnd, identity)
+                or not self.valid_player()):
+            return
+        destination = self.navigation_strip.navigation_history.destination(direction)
+        if not destination:
+            return
+        target, url, _ = destination
+        self.placement_serial += 1
+        self.switch_bounds = None
+        self.manual_timestamp_target = None
+        if self.launch_video(url, self.player_mode, switching=True,
+                             embedding_fallback=self.embedding_fallback,
+                             navigation_target=target):
+            self.record_history(url)
 
     def clear_history(self):
         if self.history and messagebox.askyesno(
@@ -4493,25 +4667,36 @@ class MiniPlayer:
             if not self.exiting:
                 self.root.after(15,self.poll_link_drag)
 
-    def launch_video(self, url, mode, switching=False, capture=None, embedding_fallback=False):
+    def launch_video(self, url, mode, switching=False, capture=None, embedding_fallback=False,
+                     navigation_target=None):
         if self.pending or self.exiting or self.exit_requested:
             return False
         self.brave = self.brave or find_brave()
         if not self.brave:
             messagebox.showerror(APP_NAME, "Brave could not be found. Install Brave and try again.", parent=self.root)
             return False
-        self.navigation_strip.hide()
+        if navigation_target is None:
+            self.navigation_strip.hide()
         self.reset_history_probe()
         self.stop_autoplay_helper()
         self.valid_player()
         self.try_recover_player()
         self.recovery = None
         old_hwnd = self.player_hwnd
+        navigation = (self.navigation_strip.navigation_history
+                      if switching and old_hwnd else PlayerNavigationHistory())
+        if switching and old_hwnd:
+            navigation.observe(history_key(self.player_url), time.monotonic(),
+                               (old_hwnd, self.player_identity), self.player_url)
         if switching and old_hwnd and mode=="mini" and self.player_mode=="mini" and self.embed_token and self.embed_host:
             state=self.embed_host.state(self.embed_token)
             if state and (time.monotonic()-state["reported_at"]<5 or not state["reported_at"]):
                 if self.embed_host.replace_video(self.embed_token,url):
                     self.player_url=url
+                    navigation.attach(history_key(url), (old_hwnd, self.player_identity), url,
+                                      navigation_target)
+                    self.navigation_strip.navigation_history = navigation
+                    self.navigation_strip.native_state_next = 0.0
                     self.original_title=None
                     self.embed_failure_handled=None
                     self.embed_autoplay_tried=None
@@ -4577,7 +4762,8 @@ class MiniPlayer:
             "mode": mode,"token":token,"marker":marker,"url":url,
             "rect":rect,"visible":visible,"candidate":None,
             "candidate_identity":None,"capture":capture,
-            "embedding_fallback":bool(embedding_fallback)
+            "embedding_fallback":bool(embedding_fallback),
+            "navigation_history":navigation,"navigation_target":navigation_target
         }
         self.status.set("Opening the YouTube player..." if mode == "mini" else "Opening the Brave app window...")
         return True
@@ -4736,8 +4922,10 @@ class MiniPlayer:
             if pending["visible"]:
                 self.reveal_player(self.player_hwnd,self.player_identity)
             return
-        if self.launch_video(pending["url"],"normal",switching=old,embedding_fallback=True):
+        if self.launch_video(pending["url"],"normal",switching=old,embedding_fallback=True,
+                             navigation_target=pending.get("navigation_target")):
             self.pending["visible"]=pending["visible"]
+            self.pending["navigation_history"]=pending["navigation_history"]
 
     def check_pending(self):
         pending=self.pending
@@ -4824,6 +5012,10 @@ class MiniPlayer:
         self.recovery_allowed = True
         self.player_url = pending["url"]
         self.player_mode = pending["mode"]
+        navigation = pending["navigation_history"]
+        navigation.attach(history_key(self.player_url), (hwnd, self.player_identity),
+                          self.player_url, pending.get("navigation_target"))
+        self.navigation_strip.navigation_history = navigation
         self.embed_token = pending["token"]
         self.embed_failure_handled = None
         self.stop_autoplay_helper()
@@ -4848,6 +5040,8 @@ class MiniPlayer:
             # Close the old window and remove Tk surfaces FIRST. Then show,
             # position and raise the new one regardless of selected mode.
             self.reveal_player(hwnd,self.player_identity,pending["rect"])
+            if pending.get("navigation_target") is not None:
+                self.navigation_strip.sync()
             if pending["rect"]:
                 self.verify_replacement_geometry(hwnd,self.player_identity,pending["rect"])
         else:
@@ -5390,6 +5584,8 @@ class MiniPlayer:
                     self.pin_history(*url)
                 elif kind == "history_move":
                     self.move_history(*url)
+                elif kind == "navigation_play":
+                    self.replay_navigation(*url)
                 continue
             if action == "history_clear":
                 self.clear_history()

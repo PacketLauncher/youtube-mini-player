@@ -20,6 +20,11 @@ Gal Shemesh (PacketLauncher): https://github.com/packetlauncher
 * Changing from normal to mini full screen mode takes about 3-4 seconds for the setting to load, and may flicker a large variant of the window for a slight moment before it refreshes in the mini player; I couldn't manage to make it faster, nor to hide this flickering behavior. It's not a big thing, but be my guest to fix it if you wish. If you succeed, please make a pull request.
 
 ## Changelog
+v1.0.0.2
+December 31, 2026
+- Fixed navigation arrows sometimes not working.
+- Fixed gap between forward arrow and minimize buttons.
+
 v1.0.0.1
 December 29, 2026
 - Added a playing history list of 40 entries to the context menu:
